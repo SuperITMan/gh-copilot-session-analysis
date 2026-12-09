@@ -5,6 +5,7 @@ Python 3.9+, no dependencies. Copilot's logs are read, never modified. Pull requ
 (GitHub), merge requests with glab (GitLab).
 
   python copilot_report.py list           [--month YYYY-MM | --all] [--project P] [--search T] [--sort date|human|prompts]
+  python copilot_report.py find           [WORD ...] [--period P] [--project P] [--limit N]
   python copilot_report.py extract        ID [--all-turns]
   python copilot_report.py annotate       ID --file note.json
   python copilot_report.py annotate-month YYYY-MM --file note.json
@@ -19,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -878,6 +880,101 @@ def work_done(s: Session, commits: list, prs: list) -> dict:
     }
 
 
+def find_period(text: str, now=None):
+    """Period the user remembers: today, yesterday, this-week, last-week, this-month, last-month,
+    last-N-days, YYYY-MM, YYYY-MM-DD or YYYY-MM-DD..YYYY-MM-DD. Weeks start on Monday, local time."""
+    now = (now or datetime.now()).astimezone()
+    day = lambda d: datetime(d.year, d.month, d.day).astimezone()
+    today, t = day(now), text.strip().lower().replace(" ", "-").replace("_", "-")
+    monday = today - timedelta(days=today.weekday())
+    m = re.fullmatch(r"last-(\d{1,3})-days?", t)
+    if t in ("today", "yesterday"):
+        start = today - timedelta(days=t == "yesterday")
+        return start, start + timedelta(days=1)
+    if t in ("this-week", "last-week"):
+        start = monday - timedelta(weeks=t == "last-week")
+        return start, start + timedelta(weeks=1)
+    if t in ("this-month", "last-month"):
+        y, mo = today.year, today.month
+        if t == "last-month":
+            y, mo = (y - 1, 12) if mo == 1 else (y, mo - 1)
+        return month_period(f"{y:04d}-{mo:02d}")[2]
+    if m:
+        return today - timedelta(days=int(m.group(1)) - 1), today + timedelta(days=1)
+    if re.fullmatch(r"\d{4}-\d\d", t):
+        return month_period(t)[2]
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\d)(?:\.\.(\d{4}-\d\d-\d\d))?", t)
+    if m:
+        try:
+            a = datetime.strptime(m.group(1), "%Y-%m-%d").astimezone()
+            b = datetime.strptime(m.group(2) or m.group(1), "%Y-%m-%d").astimezone()
+        except ValueError:
+            m = None
+        else:
+            return min(a, b), max(a, b) + timedelta(days=1)
+    sys.exit("Unknown period. Use today, yesterday, this-week, last-week, this-month, last-month, "
+             "last-N-days, YYYY-MM, YYYY-MM-DD or YYYY-MM-DD..YYYY-MM-DD.")
+
+
+def plain(text: str) -> str:
+    """Lower case without accents, so that "facture" matches "Facturé"."""
+    return "".join(c for c in unicodedata.normalize("NFD", text.lower()) if unicodedata.category(c) != "Mn")
+
+
+def find_sessions(sessions: list, words: list, period=None, project=None) -> list:
+    """Candidates for a session the user remembers, best first: [(session, matched words)]."""
+    words = [plain(w) for w in words if w.strip()]
+    res = []
+    for s in sessions:
+        if period and not (s.start < period[1] and s.end >= period[0]):
+            continue
+        if project and plain(project) not in plain(s.project):
+            continue
+        haystack = plain(" ".join([s.project, *s.branches] + [t["prompt"] for t in s.turns] +
+                                  [f for t in s.turns for f in t["files"]]))
+        matched = [w for w in words if w in haystack or (len(w) > 3 and w.endswith("s") and w[:-1] in haystack)]
+        if words and not matched:
+            continue
+        res.append((s, matched))
+    return sorted(res, key=lambda x: (-len(x[1]), -len(x[0].turns), -x[0].start.timestamp()))
+
+
+def cmd_find(args, config):
+    period = find_period(args.period) if args.period else None
+    notes = load_notes()["sessions"]
+    found = find_sessions(load_sessions(), args.words, period, args.project)
+    where = (f"between {period[0]:%Y-%m-%d} and {period[1] - timedelta(days=1):%Y-%m-%d}" if period else "in all months")
+    if not found:
+        print(f"No session found {where} matching the criteria.")
+        return
+    cap = timedelta(minutes=config["pause_cap_min"])
+    best = len(found[0][1])
+    # One candidate, or a single one matching more words than all the others: suggest it for confirmation
+    suggested = found[0][0] if len(found) == 1 or (args.words and best > len(found[1][1])) else None
+    print(f"{len(found)} candidate session(s) {where}" + (f", searched words: {', '.join(args.words)}" if args.words else ""))
+    if suggested:
+        print(f"Suggested: {suggested.id[:13]} (ask the user to confirm)")
+    else:
+        print("No single best match: show the candidates and let the user choose.")
+    print()
+    for i, (s, matched) in enumerate(found[:args.limit], 1):
+        n = notes.get(s.id)
+        start, end = s.start.astimezone(), s.end.astimezone()
+        span = f"{start:%Y-%m-%d %H:%M}" + (f" to {end:%Y-%m-%d}" if end.date() != start.date() else f"–{end:%H:%M}")
+        print(f"{i}. {s.id[:13]}  {span}  {s.source}  {s.project}"
+              + (f" ({', '.join(sorted(s.branches))})" if s.branches else ""))
+        print(f"   {plural(len(s.turns), 'prompt')}, {duration(minutes(s.human_intervals(cap)))} human, "
+              f"{STATUSES[n['status']] if n else 'to describe'}"
+              + (f", matches: {', '.join(matched)}" if args.words else ""))
+        if n:
+            print(f"   Title: {n['title']}")
+        print(f"   First prompt: {truncate(mask(' '.join(s.turns[0]['prompt'].split())), 140)}")
+        if len(s.turns) > 1:
+            print(f"   Last prompt: {truncate(mask(' '.join(s.turns[-1]['prompt'].split())), 140)}")
+    if len(found) > args.limit:
+        print(f"\n{len(found) - args.limit} more: add words or narrow the period.")
+
+
 def cmd_extract(args, _config):
     s = find(load_sessions(), args.id)
     repos = Repos()
@@ -1300,6 +1397,13 @@ def main():
     c.add_argument("--search", help="only sessions whose prompts contain this text")
     c.add_argument("--sort", choices=("date", "human", "prompts"), default="date")
     c.set_defaults(f=cmd_list)
+    c = sp.add_parser("find", help="find a session the user remembers, from words and a period")
+    c.add_argument("words", nargs="*", help="words from the prompts, project, branch or files (any of them)")
+    c.add_argument("--period", help="today, yesterday, this-week, last-week, this-month, last-month, "
+                                    "last-N-days, YYYY-MM, YYYY-MM-DD or YYYY-MM-DD..YYYY-MM-DD")
+    c.add_argument("--project", help="only projects whose name contains this text")
+    c.add_argument("--limit", type=int, default=10)
+    c.set_defaults(f=cmd_find)
     c = sp.add_parser("extract", help="filtered extract of a session, to write its summary")
     c.add_argument("id")
     c.add_argument("--all-turns", action="store_true", help="do not omit the middle of long sessions")

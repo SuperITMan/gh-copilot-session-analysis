@@ -72,6 +72,16 @@ w = c.analyse([a], {"sessions": {a.id: {"status": "done", "title": "t", "summary
 v("gain from days", w["gain"], 480 - 20.0)
 h = c.render_session(w, cfg, False)
 v("days shown", all(x in h for x in ("1 day of work without Copilot", "8 working hours per day", "lines added")), True)
+# Finding a session the user remembers. Wednesday 2026-12-09: last week = Monday 30 Nov to Sunday 6 Dec
+wed = datetime(2026, 12, 9, 15, 0)
+v("periods", [tuple(f"{d:%Y-%m-%d}" for d in c.find_period(x, wed)) for x in
+              ("last-week", "this-week", "yesterday", "last-month", "last-7-days", "2026-11-10..2026-11-12")],
+  [("2026-11-30", "2026-12-07"), ("2026-12-07", "2026-12-14"), ("2026-12-08", "2026-12-09"),
+   ("2026-11-01", "2026-12-01"), ("2026-12-03", "2026-12-10"), ("2026-11-10", "2026-11-13")])
+v("find by words", [(s.id[:4], m) for s, m in c.find_sessions(S, ["CSV", "exports", "nothing"])], [("aaaa", ["csv", "exports"]), ("eeee", ["exports"])])
+v("find by period", [s.id[:4] for s, _ in c.find_sessions(S, [], c.find_period("2026-11-10"))], ["aaaa", "bbbb"])
+v("find across months", [s.id[:4] for s, _ in c.find_sessions(S, [], c.find_period("2026-12-02"))], ["eeee"])
+v("find accents", [s.id[:4] for s, _ in c.find_sessions(S, ["CLIENT"], None, "portál")], ["cccc"])
 for raw in ("password=hunter2", 'api_key: "abc def"', "postgres://u:pw@h/db", "Bearer abcdefghijklmnop", "ghp_"+"a"*36,
             "Server=x;Password=Zz9!;", "the password is Sunny12", "le mot de passe est Soleil12"):
     m = c.mask(raw); v("mask "+m, any(x in m for x in ("hunter2","abc def",":pw@","abcdefghij","aaaa","Zz9","Sunny","Soleil")), False)
