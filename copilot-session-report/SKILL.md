@@ -22,7 +22,7 @@ The script `scripts/copilot_report.py`, in this skill's folder, computes every f
 3. Analyse the session in depth (see "Analyse what was done" below), then write:
    - `title`: the outcome, in 12 words at most. "CSV export of invoices added", not "Work on the billing module".
    - `summary`: 2 to 4 sentences. The need, what was done, where it stands. No file names, jargon, code, or names of people or clients. Only state what the prompts, actions or commits show. If the outcome is not visible, say so.
-4. Show the title and summary to the user, in batches of 5 at most, and ask for each session:
+4. Take the sessions one at a time (the user may ask for a few at once). The user does not remember what each session was about, so first remind them of it (see "Remind the user of the session" below), then show the title and summary, and only then ask:
    - The status: done, partial or abandoned?
    - The estimate without Copilot (see "Ask for the estimate" below). For an abandoned session, do not ask.
 5. Write a temporary UTF-8 JSON file, save it, then delete it:
@@ -53,6 +53,22 @@ The script `scripts/copilot_report.py`, in this skill's folder, computes every f
 
 Only state what this data shows. Do not repeat the figures: the report shows them.
 
+## Remind the user of the session
+
+Before any question about a session, give the user a short reminder, from the extract only, so they can answer without opening anything:
+
+- **When and where**: the date (or "from … to …" and the number of active days, from `work_done`), the project and the branch.
+- **What was asked**: the first request in one sentence, and any change of direction later on.
+- **What was done**: the parts of the product touched, a few notable file or feature names if they help the user recognise the work, and the checks run (tests, build), with failures.
+- **What came out**: the commits (number and the most telling titles) and the pull or merge requests with their state.
+- **How it ended**: what the last prompts show, or "the end of the session does not show the outcome".
+
+Keep it to about 6 lines, as a short list. This reminder is for the user only: technical words and file names are allowed here, never in `title` or `summary`.
+
+Do not show the human time, agent time or cost before the estimate: they would anchor the answer. They appear in the report.
+
+If the user still does not recognise the session, show more of it (the list of prompts, in short, with their dates) before accepting "I don't know".
+
 ## Ask for the estimate
 
 Ask: "How much working time would the same result have taken you without Copilot? Answer in hours, days or weeks." Then:
@@ -70,7 +86,7 @@ Use this for a large work session the user knows brought significant value. The 
 1. Find the session. If the user gives an ID, use it. Otherwise run `python <skill>/scripts/copilot_report.py list --all --sort human`, narrowed with `--project NAME` or `--search WORD` (a word from the prompts) if the user mentions a project, a topic or a date. Show the best candidates (date, project, prompts, human time) and let the user confirm which one.
 2. Run `python <skill>/scripts/copilot_report.py extract ID --all-turns`, so the middle of a long session is not left out.
 3. Analyse it as described in "Analyse what was done", then draft `title` and `summary`.
-4. Ask the user only what the extract cannot show, at most 4 questions at a time. Always ask for the status and the estimate without Copilot, in hours, days or weeks. Then, as needed:
+4. Remind the user of the session first (see "Remind the user of the session"). Then ask only what the extract cannot show, at most 4 questions at a time. Always ask for the status and the estimate without Copilot, in hours, days or weeks. Then, as needed:
    - `context`: what was the need, and why did it matter (deadline, blocked team, customer request, risk)?
    - `impact`: what did the result change, and for whom? Anything measured or observed since (time saved each month, incident avoided, release shipped)?
    - The outcome, if the extract does not show how the session ended.
