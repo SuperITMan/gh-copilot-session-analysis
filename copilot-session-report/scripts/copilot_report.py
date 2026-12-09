@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Mesure les sessions GitHub Copilot (CLI et VS Code) et produit une synthèse mensuelle HTML.
+"""Measures GitHub Copilot sessions (CLI and VS Code) and produces a monthly HTML summary.
 
-Python 3.9+, aucune dépendance. Les journaux de Copilot sont lus, jamais modifiés.
+Python 3.9+, no dependencies. Copilot's logs are read, never modified.
 
-  python copilot_report.py list     [--mois AAAA-MM]
-  python copilot_report.py extract  ID
-  python copilot_report.py annotate ID --fichier note.json
-  python copilot_report.py annotate-mois AAAA-MM --fichier note.json
-  python copilot_report.py report   [--mois AAAA-MM] [--sortie fichier.html]
+  python copilot_report.py list           [--month YYYY-MM]
+  python copilot_report.py extract        ID
+  python copilot_report.py annotate       ID --file note.json
+  python copilot_report.py annotate-month YYYY-MM --file note.json
+  python copilot_report.py report         [--month YYYY-MM] [--output file.html]
 """
 from __future__ import annotations
 
@@ -22,90 +22,90 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-USD_PAR_CREDIT = 0.01          # tarif public GitHub : 1 AI credit = 0,01 USD
-NANO = 1_000_000_000           # 1 crédit = 1e9 nano-AIU dans les journaux
-MARGE_COMMIT = timedelta(minutes=30)
-STATUTS = {"abouti": "Abouti", "partiel": "Partiel", "abandonne": "Abandonné"}
-MOIS_FR = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août",
-           "septembre", "octobre", "novembre", "décembre"]
-CONFIG_DEFAUT = {
-    "nom": "",                  # affiché en tête du rapport
-    "plafond_pause_min": 10,    # temps maximum compté entre une réponse et le prompt suivant
-    "taux_horaire_eur": None,   # facultatif : valorise le gain estimé en euros
-    "eur_par_usd": None,        # facultatif : nécessaire avec taux_horaire_eur
+USD_PER_CREDIT = 0.01          # GitHub public price: 1 AI credit = 0.01 USD
+NANO = 1_000_000_000           # 1 credit = 1e9 nano-AIU in the logs
+COMMIT_MARGIN = timedelta(minutes=30)
+STATUSES = {"done": "Done", "partial": "Partial", "abandoned": "Abandoned"}
+MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August",
+          "September", "October", "November", "December"]
+DEFAULT_CONFIG = {
+    "name": "",                 # shown at the top of the report
+    "pause_cap_min": 10,        # maximum time counted between a response and the next prompt
+    "hourly_rate_eur": None,    # optional: values the estimated time saved in euros
+    "eur_per_usd": None,        # optional: required with hourly_rate_eur
 }
 
 
-# --------------------------------------------------------------------------- utilitaires
+# --------------------------------------------------------------------------- helpers
 
-def dossier_copilot() -> Path:
+def copilot_dir() -> Path:
     return Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
 
 
-def dossier_donnees() -> Path:
-    return Path(os.environ.get("COPILOT_REPORT_HOME") or dossier_copilot() / "session-report")
+def data_dir() -> Path:
+    return Path(os.environ.get("COPILOT_REPORT_HOME") or copilot_dir() / "session-report")
 
 
-def lire_json(chemin: Path, defaut):
+def read_json(path: Path, default):
     try:
-        return json.loads(chemin.read_text(encoding="utf-8-sig"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
-        return defaut
+        return default
     except ValueError as e:
-        sys.exit(f"Fichier JSON invalide : {chemin} ({e})")
+        sys.exit(f"Invalid JSON file: {path} ({e})")
 
 
-def ecrire_json(chemin: Path, contenu) -> None:
-    chemin.parent.mkdir(parents=True, exist_ok=True)
-    tmp = chemin.with_suffix(".tmp")
-    tmp.write_text(json.dumps(contenu, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, chemin)
+def write_json(path: Path, content) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(content, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
 
 
-def charger_config() -> dict:
-    chemin = dossier_donnees() / "config.json"
-    if not chemin.exists():
-        ecrire_json(chemin, CONFIG_DEFAUT)
-    config = {**CONFIG_DEFAUT, **lire_json(chemin, {})}
-    for cle in ("plafond_pause_min", "taux_horaire_eur", "eur_par_usd"):
-        v = config[cle]
-        if v is None and cle != "plafond_pause_min":
+def load_config() -> dict:
+    path = data_dir() / "config.json"
+    if not path.exists():
+        write_json(path, DEFAULT_CONFIG)
+    config = {**DEFAULT_CONFIG, **read_json(path, {})}
+    for key in ("pause_cap_min", "hourly_rate_eur", "eur_per_usd"):
+        v = config[key]
+        if v is None and key != "pause_cap_min":
             continue
-        if nombre(v) is None or v <= 0:
-            sys.exit(f"config.json : « {cle} » doit être un nombre positif.")
+        if number(v) is None or v <= 0:
+            sys.exit(f'config.json: "{key}" must be a positive number.')
     return config
 
 
-def charger_notes() -> dict:
-    notes = lire_json(dossier_donnees() / "annotations.json", {})
+def load_notes() -> dict:
+    notes = read_json(data_dir() / "annotations.json", {})
     notes.setdefault("sessions", {})
-    notes.setdefault("mois", {})
+    notes.setdefault("months", {})
     return notes
 
 
-def dico(v) -> dict:
+def as_dict(v) -> dict:
     return v if isinstance(v, dict) else {}
 
 
-def nombre(v):
+def number(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else None
 
 
-def date_iso(v):
+def iso_date(v):
     if not isinstance(v, str):
         return None
-    # Python 3.9/3.10 n'acceptent que 3 ou 6 décimales et pas le suffixe Z
+    # Python 3.9/3.10 only accept 3 or 6 decimals and no Z suffix
     m = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$", v.strip())
     if not m:
         return None
-    zone = m.group(3) or "Z"
-    zone = "+00:00" if zone == "Z" else zone if ":" in zone else zone[:3] + ":" + zone[3:]
+    tz = m.group(3) or "Z"
+    tz = "+00:00" if tz == "Z" else tz if ":" in tz else tz[:3] + ":" + tz[3:]
     frac = ((m.group(2) or "") + "000000")[:6]
-    return datetime.fromisoformat(f"{m.group(1)}.{frac}{zone}")
+    return datetime.fromisoformat(f"{m.group(1)}.{frac}{tz}")
 
 
-def date_ms(v):
-    if nombre(v) is None or v == 0:
+def ms_date(v):
+    if number(v) is None or v == 0:
         return None
     try:
         return datetime.fromtimestamp(v / 1000, timezone.utc)
@@ -113,92 +113,93 @@ def date_ms(v):
         return None
 
 
+# Prompts may be written in English or French: both are detected.
 SECRETS = [
-    (re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?(-----END [^-]*PRIVATE KEY-----|\Z)", re.S), "[CLÉ PRIVÉE]"),
+    (re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?(-----END [^-]*PRIVATE KEY-----|\Z)", re.S), "[PRIVATE KEY]"),
     (re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{15,}|sk-[\w-]{16,}|"
                 r"xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16}|AIza[\w-]{30,})"), "[SECRET]"),
-    (re.compile(r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*"), "[JETON]"),
+    (re.compile(r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*"), "[TOKEN]"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[\w.~+/=-]{12,}"), r"\1 [SECRET]"),
     (re.compile(r"(\w+://[^\s:/@]+):[^\s@]+@"), r"\1:[SECRET]@"),
     (re.compile(r"""(?i)([\w-]*(?:password|passwd|pwd|secret|token|api[_-]?key|account[_-]?key|mot de passe)[\w-]*"""
-                r"""["']?\s*(?:[:=]|\s+est\s+)\s*)("[^"]*"|'[^']*'|[^\s;,"']+)"""), r"\1[SECRET]"),
+                r"""["']?\s*(?:[:=]|\s+(?:is|est)\s+)\s*)("[^"]*"|'[^']*'|[^\s;,"']+)"""), r"\1[SECRET]"),
     (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "[EMAIL]"),
 ]
 
 
-def masquer(texte: str) -> str:
-    for motif, rempl in SECRETS:
-        texte = motif.sub(rempl, texte)
-    return texte
+def mask(text: str) -> str:
+    for pattern, repl in SECRETS:
+        text = pattern.sub(repl, text)
+    return text
 
 
-def couper(texte: str, n: int) -> str:
-    texte = texte.strip()
-    return texte if len(texte) <= n else texte[:n].rstrip() + " […]"
+def truncate(text: str, n: int) -> str:
+    text = text.strip()
+    return text if len(text) <= n else text[:n].rstrip() + " […]"
 
 
-# --------------------------------------------------------------------------- modèle
+# --------------------------------------------------------------------------- model
 
 class Session:
     def __init__(self, sid: str, source: str):
         self.id, self.source = sid, source
-        self.debut_session = None
-        self.dossier = None             # répertoire de travail, s'il est connu
+        self.session_start = None
+        self.folder = None              # working directory, if known
         self.branches: set = set()
-        self.tours: list = []           # un tour = un prompt humain et le travail de l'agent
-        self.credits: list = []         # [(date, crédits)]
-        self.credits_complets = True
-        self.modeles: dict = {}
-        self.fins_inconnues = 0
-        self.depot = None               # dépôt « proprietaire/nom » fourni par la CLI
+        self.turns: list = []           # a turn = one human prompt and the agent's work
+        self.credits: list = []         # [(date, credits)]
+        self.credits_complete = True
+        self.models: dict = {}
+        self.unknown_ends = 0
+        self.repo = None                # "owner/name" repository given by the CLI
 
-    def ajouter_tour(self, debut, prompt):
-        self.tours.append({"debut": debut, "fin": debut, "prompt": prompt or "",
-                           "attentes": [], "fichiers": [], "commandes": []})
-
-    @property
-    def debut(self):
-        return self.tours[0]["debut"]
+    def add_turn(self, start, prompt):
+        self.turns.append({"start": start, "end": start, "prompt": prompt or "",
+                           "waits": [], "files": [], "commands": []})
 
     @property
-    def fin(self):
-        return max(t["fin"] for t in self.tours)
+    def start(self):
+        return self.turns[0]["start"]
 
     @property
-    def projet(self):
-        if self.depot:
-            return self.depot.rstrip("/").split("/")[-1]
-        if self.dossier:
-            return re.split(r"[\\/]", self.dossier.rstrip("\\/"))[-1] or self.dossier
-        return "Sans projet"
+    def end(self):
+        return max(t["end"] for t in self.turns)
 
-    def intervalles_humains(self, plafond: timedelta) -> list:
-        """Temps humain : lecture + rédaction avant chaque prompt, et réponses aux demandes de l'agent."""
-        res, precedent = [], self.debut_session
-        for t in self.tours:
-            if precedent and t["debut"] > precedent:
-                res.append((max(precedent, t["debut"] - plafond), t["debut"]))
-            for a, b in t["attentes"]:
-                res.append((max(a, b - plafond), b))
-            precedent = t["fin"]
+    @property
+    def project(self):
+        if self.repo:
+            return self.repo.rstrip("/").split("/")[-1]
+        if self.folder:
+            return re.split(r"[\\/]", self.folder.rstrip("\\/"))[-1] or self.folder
+        return "No project"
+
+    def human_intervals(self, cap: timedelta) -> list:
+        """Human time: reading and writing before each prompt, and answers to the agent's requests."""
+        res, previous = [], self.session_start
+        for t in self.turns:
+            if previous and t["start"] > previous:
+                res.append((max(previous, t["start"] - cap), t["start"]))
+            for a, b in t["waits"]:
+                res.append((max(a, b - cap), b))
+            previous = t["end"]
         return res
 
-    def intervalles_agent(self) -> list:
+    def agent_intervals(self) -> list:
         res = []
-        for t in self.tours:
-            curseur = t["debut"]
-            for a, b in fusionner(t["attentes"]):
-                if a > curseur:
-                    res.append((curseur, a))
-                curseur = max(curseur, b)
-            if t["fin"] > curseur:
-                res.append((curseur, t["fin"]))
+        for t in self.turns:
+            cursor = t["start"]
+            for a, b in merge(t["waits"]):
+                if a > cursor:
+                    res.append((cursor, a))
+                cursor = max(cursor, b)
+            if t["end"] > cursor:
+                res.append((cursor, t["end"]))
         return res
 
 
-def fusionner(intervalles: list) -> list:
+def merge(intervals: list) -> list:
     res: list = []
-    for a, b in sorted(intervalles):
+    for a, b in sorted(intervals):
         if res and a <= res[-1][1]:
             res[-1] = (res[-1][0], max(res[-1][1], b))
         elif b > a:
@@ -206,740 +207,740 @@ def fusionner(intervalles: list) -> list:
     return res
 
 
-def minutes(intervalles: list, periode=None) -> float:
+def minutes(intervals: list, period=None) -> float:
     total = 0.0
-    for a, b in fusionner(intervalles):
-        if periode:
-            a, b = max(a, periode[0]), min(b, periode[1])
+    for a, b in merge(intervals):
+        if period:
+            a, b = max(a, period[0]), min(b, period[1])
         if b > a:
             total += (b - a).total_seconds() / 60
     return total
 
 
-def credits_periode(s: Session, periode=None):
-    """Crédits sur la période, ou None si Copilot n'en a enregistré aucun pour la session."""
+def period_credits(s: Session, period=None):
+    """Credits in the period, or None if Copilot recorded none for the session."""
     if not s.credits:
         return None
-    return sum(c for d, c in s.credits if not periode or periode[0] <= d < periode[1])
+    return sum(c for d, c in s.credits if not period or period[0] <= d < period[1])
 
 
-# --------------------------------------------------------------------------- lecture : Copilot CLI
+# --------------------------------------------------------------------------- reading: Copilot CLI
 
-OUTILS_QUESTION = {"ask_user", "exit_plan_mode"}
+QUESTION_TOOLS = {"ask_user", "exit_plan_mode"}
 
 
-def fichiers_commandes(args) -> tuple:
-    fichiers, commandes = [], []
+def files_and_commands(args) -> tuple:
+    files, commands = [], []
     if isinstance(args, str):
-        fichiers += re.findall(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", args, re.M)
+        files += re.findall(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", args, re.M)
     elif isinstance(args, dict):
-        for cle in ("input", "patch"):
-            if isinstance(args.get(cle), str):
-                fichiers += re.findall(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", args[cle], re.M)
+        for key in ("input", "patch"):
+            if isinstance(args.get(key), str):
+                files += re.findall(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", args[key], re.M)
         if isinstance(args.get("command"), str):
-            commandes.append(args["command"])
-    return fichiers, commandes
+            commands.append(args["command"])
+    return files, commands
 
 
-def lire_cli(chemin: Path, ids: set, appels_vus: set):
-    s = Session(chemin.parent.name, "Copilot CLI")
-    attentes: dict = {}
-    total, base, somme_appels = 0.0, 0.0, 0.0
-    avec_appels = appels_etrangers = False
-    dernier_cumul = derniere_reponse = None
+def read_cli(path: Path, ids: set, seen_calls: set):
+    s = Session(path.parent.name, "Copilot CLI")
+    waits: dict = {}
+    total, base, call_sum = 0.0, 0.0, 0.0
+    has_calls = foreign_calls = False
+    last_cumulative = last_response = None
 
-    def compter(valeur, quand):
+    def count(value, when):
         nonlocal total
-        if valeur > total + 1e-9 or not s.credits:
-            s.credits.append((quand, max(0.0, valeur - total)))
-            total = max(total, valeur)
+        if value > total + 1e-9 or not s.credits:
+            s.credits.append((when, max(0.0, value - total)))
+            total = max(total, value)
 
     try:
-        flux = chemin.open("r", encoding="utf-8", errors="replace")
+        stream = path.open("r", encoding="utf-8", errors="replace")
     except OSError:
         return None
-    with flux:
-        for ligne in flux:
+    with stream:
+        for line in stream:
             try:
-                ev = json.loads(ligne)
+                ev = json.loads(line)
             except ValueError:
-                continue                # ligne tronquée (session en cours, arrêt brutal)
+                continue                # truncated line (session in progress, crash)
             if not isinstance(ev, dict):
                 continue
-            genre, data, quand = str(ev.get("type") or ""), dico(ev.get("data")), date_iso(ev.get("timestamp"))
-            if quand is None:
+            kind, data, when = str(ev.get("type") or ""), as_dict(ev.get("data")), iso_date(ev.get("timestamp"))
+            if when is None:
                 continue
-            tour = s.tours[-1] if s.tours else None
+            turn = s.turns[-1] if s.turns else None
 
-            if genre in ("session.start", "session.resume", "session.context_changed"):
-                ctx = dico(data.get("context")) or data
-                if genre == "session.start":
-                    s.debut_session = s.debut_session or quand
-                s.dossier = s.dossier or ctx.get("gitRoot") or ctx.get("cwd")
-                s.depot = s.depot or (ctx.get("repository") if isinstance(ctx.get("repository"), str) else None)
+            if kind in ("session.start", "session.resume", "session.context_changed"):
+                ctx = as_dict(data.get("context")) or data
+                if kind == "session.start":
+                    s.session_start = s.session_start or when
+                s.folder = s.folder or ctx.get("gitRoot") or ctx.get("cwd")
+                s.repo = s.repo or (ctx.get("repository") if isinstance(ctx.get("repository"), str) else None)
                 if isinstance(ctx.get("branch"), str):
                     s.branches.add(ctx["branch"])
 
-            elif genre == "user.message":
-                # « source » signale un message injecté (skill, agent) et non tapé par l'humain
-                origine = data.get("source")
-                if ev.get("agentId") or (isinstance(origine, str) and origine not in ("", "user")):
-                    if tour:
-                        tour["fin"] = max(tour["fin"], quand)
+            elif kind == "user.message":
+                # "source" marks a message injected by a skill or agent, not typed by the human
+                origin = data.get("source")
+                if ev.get("agentId") or (isinstance(origin, str) and origin not in ("", "user")):
+                    if turn:
+                        turn["end"] = max(turn["end"], when)
                     continue
-                s.ajouter_tour(quand, data.get("content") if isinstance(data.get("content"), str) else "")
+                s.add_turn(when, data.get("content") if isinstance(data.get("content"), str) else "")
 
-            elif genre.startswith("permission."):
+            elif kind.startswith("permission."):
                 rid = data.get("requestId")
-                if genre == "permission.requested":
-                    attentes[rid] = quand
-                elif rid in attentes and tour:
-                    tour["attentes"].append((attentes.pop(rid), quand))
+                if kind == "permission.requested":
+                    waits[rid] = when
+                elif rid in waits and turn:
+                    turn["waits"].append((waits.pop(rid), when))
 
-            elif genre.startswith(("assistant.", "tool.execution_")):
-                if tour:
-                    tour["fin"] = max(tour["fin"], quand)
-                if genre == "assistant.message":
-                    derniere_reponse = quand
+            elif kind.startswith(("assistant.", "tool.execution_")):
+                if turn:
+                    turn["end"] = max(turn["end"], when)
+                if kind == "assistant.message":
+                    last_response = when
                     if isinstance(data.get("model"), str):
-                        s.modeles[data["model"]] = s.modeles.get(data["model"], 0) + 1
-                if genre == "tool.execution_start" and tour:
-                    nom, args = str(data.get("toolName") or ""), data.get("arguments")
-                    if nom in OUTILS_QUESTION:
-                        attentes[data.get("toolCallId")] = quand
-                    f, c = fichiers_commandes(args)
-                    if nom in ("edit", "create", "str_replace_editor", "write", "str_replace", "insert"):
-                        a = dico(args)
-                        lu = a.get("command") == "view"
+                        s.models[data["model"]] = s.models.get(data["model"], 0) + 1
+                if kind == "tool.execution_start" and turn:
+                    name, args = str(data.get("toolName") or ""), data.get("arguments")
+                    if name in QUESTION_TOOLS:
+                        waits[data.get("toolCallId")] = when
+                    f, c = files_and_commands(args)
+                    if name in ("edit", "create", "str_replace_editor", "write", "str_replace", "insert"):
+                        a = as_dict(args)
+                        is_view = a.get("command") == "view"
                         p = a.get("path") or a.get("file_path") or a.get("filePath")
-                        f, c = ([p] if isinstance(p, str) and not lu else []), []
-                    tour["fichiers"] += f
-                    tour["commandes"] += c
-                elif genre == "tool.execution_complete" and tour and data.get("toolCallId") in attentes:
-                    tour["attentes"].append((attentes.pop(data["toolCallId"]), quand))
+                        f, c = ([p] if isinstance(p, str) and not is_view else []), []
+                    turn["files"] += f
+                    turn["commands"] += c
+                elif kind == "tool.execution_complete" and turn and data.get("toolCallId") in waits:
+                    turn["waits"].append((waits.pop(data["toolCallId"]), when))
 
-            if genre == "session.usage_record":
-                u = dico(data.get("usage"))
+            if kind == "session.usage_record":
+                u = as_dict(data.get("usage"))
                 if isinstance(u.get("model"), str):
-                    s.modeles[u["model"]] = s.modeles.get(u["model"], 0) + 1
+                    s.models[u["model"]] = s.models.get(u["model"], 0) + 1
                 if u.get("isByok") or data.get("isByok"):
                     continue
-                origine = data.get("sourceSessionId") or u.get("sourceSessionId") or s.id
-                num = data.get("sequence") or u.get("sequence")
-                cle = (origine, num) if num else (s.id, u.get("apiCallId") or ev.get("id"))
-                if origine != s.id and origine in ids:
-                    appels_etrangers = True   # appel recopié d'une autre session : compté là-bas
+                origin = data.get("sourceSessionId") or u.get("sourceSessionId") or s.id
+                seq = data.get("sequence") or u.get("sequence")
+                key = (origin, seq) if seq else (s.id, u.get("apiCallId") or ev.get("id"))
+                if origin != s.id and origin in ids:
+                    foreign_calls = True    # call copied from another session: counted there
                     continue
-                if cle in appels_vus:
+                if key in seen_calls:
                     continue
-                appels_vus.add(cle)
-                n = nombre(dico(u.get("copilotUsage")).get("totalNanoAiu"))
+                seen_calls.add(key)
+                n = number(as_dict(u.get("copilotUsage")).get("totalNanoAiu"))
                 if n is None:
-                    s.credits_complets = False
+                    s.credits_complete = False
                     continue
-                if not avec_appels:
-                    avec_appels, base = True, total
-                somme_appels += n / NANO
-                compter(base + somme_appels, quand)
-                dernier_cumul = quand
+                if not has_calls:
+                    has_calls, base = True, total
+                call_sum += n / NANO
+                count(base + call_sum, when)
+                last_cumulative = when
 
-            elif genre in ("session.usage_checkpoint", "session.shutdown") and not appels_etrangers:
-                n = nombre(data.get("totalNanoAiu"))
-                if n is None:           # sinon, somme des cumuls par modèle
-                    valeurs = [nombre(dico(m).get("totalNanoAiu")) for m in dico(data.get("modelMetrics")).values()]
-                    valeurs = [v for v in valeurs if v is not None]
-                    n = sum(valeurs) if valeurs else None
-                if n is not None:       # valeur cumulée depuis le début de la session
-                    compter(n / NANO, quand)
-                    dernier_cumul = quand
+            elif kind in ("session.usage_checkpoint", "session.shutdown") and not foreign_calls:
+                n = number(data.get("totalNanoAiu"))
+                if n is None:           # otherwise, sum of the per-model totals
+                    values = [number(as_dict(m).get("totalNanoAiu")) for m in as_dict(data.get("modelMetrics")).values()]
+                    values = [v for v in values if v is not None]
+                    n = sum(values) if values else None
+                if n is not None:       # cumulative value since the session started
+                    count(n / NANO, when)
+                    last_cumulative = when
 
-    if not s.tours:
+    if not s.turns:
         return None
-    if derniere_reponse and dernier_cumul and derniere_reponse > dernier_cumul + timedelta(minutes=1):
-        s.credits_complets = False
+    if last_response and last_cumulative and last_response > last_cumulative + timedelta(minutes=1):
+        s.credits_complete = False
     return s
 
 
-# --------------------------------------------------------------------------- lecture : VS Code
+# --------------------------------------------------------------------------- reading: VS Code
 
-def dossiers_vscode() -> list:
+def vscode_dirs() -> list:
     if os.environ.get("COPILOT_REPORT_VSCODE"):
         return [Path(os.environ["COPILOT_REPORT_VSCODE"])]
     if sys.platform == "win32":
-        racine = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming")
+        root = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming")
     elif sys.platform == "darwin":
-        racine = Path.home() / "Library/Application Support"
+        root = Path.home() / "Library/Application Support"
     else:
-        racine = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return [racine / v / "User" for v in ("Code", "Code - Insiders")]
+        root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return [root / v / "User" for v in ("Code", "Code - Insiders")]
 
 
-def chemin_uri(uri) -> str | None:
+def uri_path(uri) -> str | None:
     if not isinstance(uri, str) or not uri.startswith("file:"):
-        return None                     # espace distant (WSL, SSH, conteneur) : pas de dossier local
+        return None                     # remote workspace (WSL, SSH, container): no local folder
     p = unquote(urlparse(uri).path)
     return p[1:] if re.match(r"^/[A-Za-z]:", p) else p
 
 
-def rejouer(chemin: Path):
-    """VS Code enregistre une session comme un état initial suivi de modifications."""
-    racine = None
-    with chemin.open("r", encoding="utf-8", errors="replace") as flux:
-        for ligne in flux:
+def replay(path: Path):
+    """VS Code stores a session as an initial state followed by changes."""
+    root = None
+    with path.open("r", encoding="utf-8", errors="replace") as stream:
+        for line in stream:
             try:
-                op = json.loads(ligne)
+                op = json.loads(line)
             except ValueError:
                 continue
             if not isinstance(op, dict):
                 continue
-            genre, cles, valeur = op.get("kind"), op.get("k") or [], op.get("v")
-            if genre == 0 or (genre is None and "requests" in op):
-                racine = valeur if genre == 0 else op
+            kind, keys, value = op.get("kind"), op.get("k") or [], op.get("v")
+            if kind == 0 or (kind is None and "requests" in op):
+                root = value if kind == 0 else op
                 continue
-            if racine is None or not cles:
+            if root is None or not keys:
                 continue
             try:
-                noeud = racine
-                for i, cle in enumerate(cles[:-1]):
-                    if isinstance(noeud, dict) and noeud.get(cle) is None:
-                        noeud[cle] = [] if isinstance(cles[i + 1], int) else {}
-                    noeud = noeud[cle]
-                fin = cles[-1]
-                if genre == 1:
-                    if isinstance(noeud, list) and fin == len(noeud):
-                        noeud.append(valeur)
+                node = root
+                for i, key in enumerate(keys[:-1]):
+                    if isinstance(node, dict) and node.get(key) is None:
+                        node[key] = [] if isinstance(keys[i + 1], int) else {}
+                    node = node[key]
+                last = keys[-1]
+                if kind == 1:
+                    if isinstance(node, list) and last == len(node):
+                        node.append(value)
                     else:
-                        noeud[fin] = valeur
-                elif genre == 2:
-                    if isinstance(noeud, dict) and not isinstance(noeud.get(fin), list):
-                        noeud[fin] = []
-                    liste = noeud[fin]
+                        node[last] = value
+                elif kind == 2:
+                    if isinstance(node, dict) and not isinstance(node.get(last), list):
+                        node[last] = []
+                    items = node[last]
                     if isinstance(op.get("i"), int):
-                        del liste[op["i"]:]
-                    if valeur is not None:
-                        liste.extend(valeur if isinstance(valeur, list) else [valeur])
-                elif genre == 3:
-                    del noeud[fin]
+                        del items[op["i"]:]
+                    if value is not None:
+                        items.extend(value if isinstance(value, list) else [value])
+                elif kind == 3:
+                    del node[last]
             except (KeyError, IndexError, TypeError):
                 continue
-    return racine if isinstance(racine, dict) else None
+    return root if isinstance(root, dict) else None
 
 
-def lire_vscode(chemin: Path, dossier):
+def read_vscode(path: Path, folder):
     try:
-        doc = lire_vscode_json(chemin) if chemin.suffix == ".json" else rejouer(chemin)
+        doc = read_vscode_json(path) if path.suffix == ".json" else replay(path)
     except OSError:
         return None
     if not doc:
         return None
-    s = Session(str(doc.get("sessionId") or chemin.stem), "VS Code")
-    s.dossier = dossier
-    s.debut_session = date_ms(doc.get("creationDate"))
-    cumul_session = [nombre(doc.get("sessionCopilotCredits"))]
-    requetes = [r for r in doc.get("requests") or [] if isinstance(r, dict) and date_ms(r.get("timestamp"))]
-    for r in sorted(requetes, key=lambda r: r["timestamp"]):
-        debut = date_ms(r["timestamp"])
-        resultat = dico(r.get("result"))
-        meta = dico(resultat.get("metadata"))
+    s = Session(str(doc.get("sessionId") or path.stem), "VS Code")
+    s.folder = folder
+    s.session_start = ms_date(doc.get("creationDate"))
+    session_totals = [number(doc.get("sessionCopilotCredits"))]
+    requests = [r for r in doc.get("requests") or [] if isinstance(r, dict) and ms_date(r.get("timestamp"))]
+    for r in sorted(requests, key=lambda r: r["timestamp"]):
+        start = ms_date(r["timestamp"])
+        result = as_dict(r.get("result"))
+        meta = as_dict(result.get("metadata"))
         msg = r.get("message")
-        s.ajouter_tour(debut, msg if isinstance(msg, str) else dico(msg).get("text"))
-        tour = s.tours[-1]
-        fin = date_ms(dico(r.get("modelState")).get("completedAt"))
-        if fin is None:
-            duree = nombre(dico(resultat.get("timings")).get("totalElapsed")) or nombre(r.get("elapsedMs"))
-            fin = debut + timedelta(milliseconds=duree) if duree else None
-        if fin is None:
-            s.fins_inconnues += 1
-        tour["fin"] = max(debut, fin or debut)
-        attente = nombre(r.get("timeSpentWaiting"))
-        if attente and tour["fin"] > debut:
-            tour["attentes"].append((max(debut, tour["fin"] - timedelta(milliseconds=attente)), tour["fin"]))
-        modele = meta.get("resolvedModel") or r.get("modelId")
-        if isinstance(modele, str):
-            nom = modele.split("/", 1)[-1]
-            s.modeles[nom] = s.modeles.get(nom, 0) + 1
-        credit = next((c for c in (nombre(o.get("copilotCredits")) for o in (resultat, meta, r)) if c is not None), None)
-        cumul_session += [nombre(o.get("sessionCopilotCredits")) for o in (resultat, meta, r)]
+        s.add_turn(start, msg if isinstance(msg, str) else as_dict(msg).get("text"))
+        turn = s.turns[-1]
+        end = ms_date(as_dict(r.get("modelState")).get("completedAt"))
+        if end is None:
+            elapsed = number(as_dict(result.get("timings")).get("totalElapsed")) or number(r.get("elapsedMs"))
+            end = start + timedelta(milliseconds=elapsed) if elapsed else None
+        if end is None:
+            s.unknown_ends += 1
+        turn["end"] = max(start, end or start)
+        waiting = number(r.get("timeSpentWaiting"))
+        if waiting and turn["end"] > start:
+            turn["waits"].append((max(start, turn["end"] - timedelta(milliseconds=waiting)), turn["end"]))
+        model = meta.get("resolvedModel") or r.get("modelId")
+        if isinstance(model, str):
+            name = model.split("/", 1)[-1]
+            s.models[name] = s.models.get(name, 0) + 1
+        credit = next((c for c in (number(o.get("copilotCredits")) for o in (result, meta, r)) if c is not None), None)
+        session_totals += [number(o.get("sessionCopilotCredits")) for o in (result, meta, r)]
         if credit is not None:
-            s.credits.append((debut, credit))
+            s.credits.append((start, credit))
         elif not (isinstance(r.get("modelId"), str) and "/" in r["modelId"] and not r["modelId"].startswith("copilot/")):
-            s.credits_complets = False
+            s.credits_complete = False
         for part in r.get("response") or []:
             if not isinstance(part, dict):
                 continue
             if part.get("kind") == "textEditGroup":
-                uri = dico(part.get("uri"))
+                uri = as_dict(part.get("uri"))
                 p = uri.get("fsPath") or uri.get("path")
                 if isinstance(p, str):
-                    tour["fichiers"].append(p)
-            terminal = dico(part.get("toolSpecificData"))
+                    turn["files"].append(p)
+            terminal = as_dict(part.get("toolSpecificData"))
             if terminal.get("kind") == "terminal":
-                cmd = terminal.get("command") or dico(terminal.get("commandLine")).get("original")
+                cmd = terminal.get("command") or as_dict(terminal.get("commandLine")).get("original")
                 if isinstance(cmd, str):
-                    tour["commandes"].append(cmd)
-    if not s.tours:
+                    turn["commands"].append(cmd)
+    if not s.turns:
         return None
-    cumuls = [c for c in cumul_session if c is not None]
-    if cumuls:                          # total publié par VS Code pour la session : fait foi s'il est supérieur
-        manque = max(cumuls) - sum(c for _, c in s.credits)
-        if manque > 1e-9 or not s.credits:
-            s.credits.append((s.tours[-1]["debut"], max(0.0, manque)))
-        s.credits_complets = True
+    totals = [c for c in session_totals if c is not None]
+    if totals:                          # session total published by VS Code: it wins if higher
+        missing = max(totals) - sum(c for _, c in s.credits)
+        if missing > 1e-9 or not s.credits:
+            s.credits.append((s.turns[-1]["start"], max(0.0, missing)))
+        s.credits_complete = True
     return s
 
 
-def lire_vscode_json(chemin: Path):
+def read_vscode_json(path: Path):
     try:
-        doc = json.loads(chemin.read_text(encoding="utf-8", errors="replace"))
+        doc = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except ValueError:
         return None
     return doc if isinstance(doc, dict) else None
 
 
-def charger_sessions() -> list:
+def load_sessions() -> list:
     sessions: dict = {}
-    journaux = sorted((dossier_copilot() / "session-state").glob("*/events.jsonl"))
-    ids, vus = {p.parent.name for p in journaux}, set()
-    for p in journaux:
-        s = lire_cli(p, ids, vus)
+    logs = sorted((copilot_dir() / "session-state").glob("*/events.jsonl"))
+    ids, seen = {p.parent.name for p in logs}, set()
+    for p in logs:
+        s = read_cli(p, ids, seen)
         if s:
             sessions[s.id] = s
-    for base in dossiers_vscode():
-        lots = [(base / "globalStorage" / "emptyWindowChatSessions", None)]
+    for base in vscode_dirs():
+        batches = [(base / "globalStorage" / "emptyWindowChatSessions", None)]
         for ws in sorted((base / "workspaceStorage").glob("*")):
             info = {}
             if (ws / "workspace.json").is_file():
-                info = dico(lire_vscode_json(ws / "workspace.json"))
-            lots.append((ws / "chatSessions", chemin_uri(info.get("folder"))))
-        for dossier, projet in lots:
-            # .jsonl d'abord : c'est le format actuel, le .json est l'ancien
-            for p in sorted(dossier.glob("*.jsonl")) + sorted(dossier.glob("*.json")):
-                s = lire_vscode(p, projet)
+                info = as_dict(read_vscode_json(ws / "workspace.json"))
+            batches.append((ws / "chatSessions", uri_path(info.get("folder"))))
+        for folder, project in batches:
+            # .jsonl first: it is the current format, .json is the old one
+            for p in sorted(folder.glob("*.jsonl")) + sorted(folder.glob("*.json")):
+                s = read_vscode(p, project)
                 if s and s.id not in sessions:
                     sessions[s.id] = s
-    return sorted(sessions.values(), key=lambda s: s.debut)
+    return sorted(sessions.values(), key=lambda s: s.start)
 
 
-# --------------------------------------------------------------------------- git et pull requests
+# --------------------------------------------------------------------------- git and pull requests
 
-def executer(cmd: list, dossier: str):
+def run(cmd: list, folder: str):
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1", "GIT_OPTIONAL_LOCKS": "0"}
     try:
-        r = subprocess.run(cmd, cwd=dossier, capture_output=True, timeout=30, env=env)
+        r = subprocess.run(cmd, cwd=folder, capture_output=True, timeout=30, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
 
 
-class Depots:
+class Repos:
     def __init__(self):
-        self.racines, self.prs, self.sans_pr = {}, {}, set()
+        self.roots, self.prs, self.no_pr = {}, {}, set()
 
-    def racine(self, dossier):
-        if dossier not in self.racines:
-            r = executer(["git", "rev-parse", "--show-toplevel"], dossier) if dossier and os.path.isdir(dossier) else None
-            self.racines[dossier] = r.strip() if r else None
-        return self.racines[dossier]
+    def root(self, folder):
+        if folder not in self.roots:
+            r = run(["git", "rev-parse", "--show-toplevel"], folder) if folder and os.path.isdir(folder) else None
+            self.roots[folder] = r.strip() if r else None
+        return self.roots[folder]
 
     def commits(self, s: Session) -> list:
-        racine = self.racine(s.dossier)
-        if not racine:
+        root = self.root(s.folder)
+        if not root:
             return []
-        auteur = (executer(["git", "config", "user.email"], racine) or "").strip()
-        if not auteur:
+        author = (run(["git", "config", "user.email"], root) or "").strip()
+        if not author:
             return []
-        brut = executer(["git", "log", "--branches", "--source", "--no-merges", "--fixed-strings", f"--author=<{auteur}>",
-                         f"--since={s.debut.isoformat()}", f"--until={(s.fin + MARGE_COMMIT).isoformat()}",
-                         "--format=%H%x1f%cI%x1f%S%x1f%s"], racine) or ""
+        raw = run(["git", "log", "--branches", "--source", "--no-merges", "--fixed-strings", f"--author=<{author}>",
+                   f"--since={s.start.isoformat()}", f"--until={(s.end + COMMIT_MARGIN).isoformat()}",
+                   "--format=%H%x1f%cI%x1f%S%x1f%s"], root) or ""
         res = []
-        for ligne in brut.splitlines():
-            champs = ligne.split("\x1f", 3)
-            quand = date_iso(champs[1]) if len(champs) == 4 else None
-            if quand and any(t["debut"] <= quand <= t["fin"] + MARGE_COMMIT for t in s.tours):
-                res.append({"hash": champs[0], "date": quand, "titre": masquer(champs[3]),
-                            "branche": champs[2].replace("refs/heads/", "")})
+        for line in raw.splitlines():
+            fields = line.split("\x1f", 3)
+            when = iso_date(fields[1]) if len(fields) == 4 else None
+            if when and any(t["start"] <= when <= t["end"] + COMMIT_MARGIN for t in s.turns):
+                res.append({"hash": fields[0], "date": when, "title": mask(fields[3]),
+                            "branch": fields[2].replace("refs/heads/", "")})
         return res
 
     def pull_requests(self, s: Session, commits: list) -> list:
-        racine = self.racine(s.dossier)
-        if not racine:
+        root = self.root(s.folder)
+        if not root:
             return []
-        if racine not in self.prs:
-            brut = executer(["gh", "pr", "list", "--author", "@me", "--state", "all", "--limit", "200", "--json",
-                             "number,title,url,state,headRefName,createdAt,closedAt"], racine)
+        if root not in self.prs:
+            raw = run(["gh", "pr", "list", "--author", "@me", "--state", "all", "--limit", "200", "--json",
+                       "number,title,url,state,headRefName,createdAt,closedAt"], root)
             try:
-                self.prs[racine] = json.loads(brut) if brut else []
+                self.prs[root] = json.loads(raw) if raw else []
             except ValueError:
-                brut = None
-                self.prs[racine] = []
-            if brut is None:
-                self.sans_pr.add(racine)
-        branches = ({c["branche"] for c in commits} | s.branches) - {"main", "master", "develop"}
+                raw = None
+                self.prs[root] = []
+            if raw is None:
+                self.no_pr.add(root)
+        branches = ({c["branch"] for c in commits} | s.branches) - {"main", "master", "develop"}
         res = []
-        for pr in self.prs[racine]:
-            ferme = date_iso(pr.get("closedAt"))
-            if pr.get("headRefName") in branches and (ferme is None or ferme >= s.debut):
-                res.append({**pr, "title": masquer(str(pr.get("title") or ""))})
+        for pr in self.prs[root]:
+            closed = iso_date(pr.get("closedAt"))
+            if pr.get("headRefName") in branches and (closed is None or closed >= s.start):
+                res.append({**pr, "title": mask(str(pr.get("title") or ""))})
         return res
 
 
-# --------------------------------------------------------------------------- commandes
+# --------------------------------------------------------------------------- commands
 
-def periode_mois(texte):
-    maintenant = datetime.now()
-    if texte:
-        m = re.fullmatch(r"(\d{4})-(\d\d)", texte)
+def month_period(text):
+    now = datetime.now()
+    if text:
+        m = re.fullmatch(r"(\d{4})-(\d\d)", text)
         if not m or not 1 <= int(m.group(2)) <= 12:
-            sys.exit("Le mois s'écrit AAAA-MM, par exemple 2026-11.")
-        a, mo = int(m.group(1)), int(m.group(2))
+            sys.exit("Write the month as YYYY-MM, for example 2026-11.")
+        y, mo = int(m.group(1)), int(m.group(2))
     else:
-        a, mo = maintenant.year, maintenant.month
-    debut = datetime(a, mo, 1).astimezone()
-    fin = datetime(a + mo // 12, mo % 12 + 1, 1).astimezone()
-    return f"{a:04d}-{mo:02d}", f"{MOIS_FR[mo - 1]} {a}", (debut, fin)
+        y, mo = now.year, now.month
+    start = datetime(y, mo, 1).astimezone()
+    end = datetime(y + mo // 12, mo % 12 + 1, 1).astimezone()
+    return f"{y:04d}-{mo:02d}", f"{MONTHS[mo - 1]} {y}", (start, end)
 
 
-def active(s: Session, periode) -> bool:
-    return any(periode[0] <= t["debut"] < periode[1] for t in s.tours)
+def active(s: Session, period) -> bool:
+    return any(period[0] <= t["start"] < period[1] for t in s.turns)
 
 
-def trouver(sessions: list, prefixe: str) -> Session:
-    res = [s for s in sessions if s.id.startswith(prefixe)]
+def find(sessions: list, prefix: str) -> Session:
+    res = [s for s in sessions if s.id.startswith(prefix)]
     if len(res) != 1:
-        sys.exit("Aucune session ne correspond à cet identifiant." if not res else
-                 "Plusieurs sessions commencent ainsi : donnez plus de caractères.")
+        sys.exit("No session matches this ID." if not res else
+                 "Several sessions start with this ID: give more characters.")
     return res[0]
 
 
-def fr(v: float, dec=0) -> str:
-    return f"{v:,.{dec}f}".replace(",", "\u202f").replace(".", ",").replace("-", "−")
+def num(v: float, dec=0) -> str:
+    return f"{v:,.{dec}f}".replace("-", "−")
 
 
-def duree(mn: float) -> str:
-    signe, mn = ("−" if mn < -0.5 else ""), int(round(abs(mn)))
-    return f"{signe}{mn} min" if mn < 60 else f"{signe}{fr(mn // 60)} h {mn % 60:02d}"
+def duration(mn: float) -> str:
+    sign, mn = ("−" if mn < -0.5 else ""), int(round(abs(mn)))
+    return f"{sign}{mn} min" if mn < 60 else f"{sign}{num(mn // 60)} h {mn % 60:02d} min"
 
 
 def usd(credits) -> str:
     if credits is None:
-        return "non disponible"
-    v = credits * USD_PAR_CREDIT
-    return "< 0,01 $" if 0 < v < 0.005 else f"{fr(v, 2)} $"
+        return "not available"
+    v = credits * USD_PER_CREDIT
+    return "< $0.01" if 0 < v < 0.005 else f"${num(v, 2)}"
 
 
 def cmd_list(args, _config):
-    _, libelle, periode = periode_mois(args.mois)
-    notes = charger_notes()["sessions"]
-    lignes = [s for s in charger_sessions() if active(s, periode)]
-    if not lignes:
-        print(f"Aucune session Copilot trouvée pour {libelle}.")
-        print("Emplacements lus :", dossier_copilot() / "session-state", *dossiers_vscode(), sep="\n  ")
+    _, label, period = month_period(args.month)
+    notes = load_notes()["sessions"]
+    rows = [s for s in load_sessions() if active(s, period)]
+    if not rows:
+        print(f"No Copilot session found for {label}.")
+        print("Locations read:", copilot_dir() / "session-state", *vscode_dirs(), sep="\n  ")
         return
-    print(f"Sessions de {libelle} : {len(lignes)}\n")
-    for s in lignes:
+    print(f"Sessions in {label}: {len(rows)}\n")
+    for s in rows:
         n = notes.get(s.id)
-        etat = STATUTS[n["statut"]] if n else "À DÉCRIRE"
-        print(f"{s.id[:13]:<14} {s.debut.astimezone():%d/%m %H:%M}  {s.source:<12} {etat:<10} "
-              f"{len(s.tours):>3} prompt(s)  {usd(credits_periode(s, periode)):>15}  {s.projet}")
+        state = STATUSES[n["status"]] if n else "TO DESCRIBE"
+        print(f"{s.id[:13]:<14} {s.start.astimezone():%m-%d %H:%M}  {s.source:<12} {state:<11} "
+              f"{len(s.turns):>3} prompt(s)  {usd(period_credits(s, period)):>15}  {s.project}")
 
 
 def cmd_extract(args, _config):
-    s = trouver(charger_sessions(), args.id)
-    depots = Depots()
-    commits = depots.commits(s)
-    tours = s.tours
-    omis = max(0, len(tours) - 40)
-    if omis:
-        tours = tours[:15] + tours[-25:]
-    contenu = {
-        "id": s.id, "source": s.source, "projet": s.projet, "branches": sorted(s.branches),
-        "debut": s.debut.astimezone().strftime("%Y-%m-%d %H:%M"),
-        "prompts_omis_au_milieu": omis,
-        "tours": [{
-            "prompt": couper(masquer(t["prompt"]), 1200),
-            "fichiers_modifies": sorted({re.split(r"[\\/]", f)[-1] for f in t["fichiers"]})[:30],
-            "commandes": [couper(masquer(c), 200) for c in t["commandes"][:15]],
-        } for t in tours],
-        "commits": [c["titre"] for c in commits],
-        "pull_requests": [f"#{p['number']} {p['title']} ({p['state']})" for p in depots.pull_requests(s, commits)],
-        "annotation_existante": charger_notes()["sessions"].get(s.id),
+    s = find(load_sessions(), args.id)
+    repos = Repos()
+    commits = repos.commits(s)
+    turns = s.turns
+    omitted = max(0, len(turns) - 40)
+    if omitted:
+        turns = turns[:15] + turns[-25:]
+    content = {
+        "id": s.id, "source": s.source, "project": s.project, "branches": sorted(s.branches),
+        "start": s.start.astimezone().strftime("%Y-%m-%d %H:%M"),
+        "prompts_omitted_in_middle": omitted,
+        "turns": [{
+            "prompt": truncate(mask(t["prompt"]), 1200),
+            "files_changed": sorted({re.split(r"[\\/]", f)[-1] for f in t["files"]})[:30],
+            "commands": [truncate(mask(c), 200) for c in t["commands"][:15]],
+        } for t in turns],
+        "commits": [c["title"] for c in commits],
+        "pull_requests": [f"#{p['number']} {p['title']} ({p['state']})" for p in repos.pull_requests(s, commits)],
+        "existing_annotation": load_notes()["sessions"].get(s.id),
     }
-    print(json.dumps(contenu, ensure_ascii=False, indent=2))
+    print(json.dumps(content, ensure_ascii=False, indent=2))
 
 
 def cmd_annotate(args, _config):
-    s = trouver(charger_sessions(), args.id)
-    note = dico(lire_json(Path(args.fichier), None))
-    erreurs = []
-    if note.get("statut") not in STATUTS:
-        erreurs.append("« statut » doit valoir abouti, partiel ou abandonne")
-    for cle in ("titre", "resume"):
-        if not isinstance(note.get(cle), str) or not note[cle].strip():
-            erreurs.append(f"« {cle} » est obligatoire")
-    estime = note.get("temps_sans_copilot_min")
-    if estime is not None and nombre(estime) is None:
-        erreurs.append("« temps_sans_copilot_min » doit être un nombre de minutes ou null")
-    if erreurs:
-        sys.exit("Note refusée : " + " ; ".join(erreurs) + ".")
-    notes = charger_notes()
+    s = find(load_sessions(), args.id)
+    note = as_dict(read_json(Path(args.file), None))
+    errors = []
+    if note.get("status") not in STATUSES:
+        errors.append('"status" must be done, partial or abandoned')
+    for key in ("title", "summary"):
+        if not isinstance(note.get(key), str) or not note[key].strip():
+            errors.append(f'"{key}" is required')
+    estimate = note.get("time_without_copilot_min")
+    if estimate is not None and number(estimate) is None:
+        errors.append('"time_without_copilot_min" must be a number of minutes or null')
+    if errors:
+        sys.exit("Note rejected: " + "; ".join(errors) + ".")
+    notes = load_notes()
     notes["sessions"][s.id] = {
-        "statut": note["statut"], "titre": masquer(note["titre"].strip()), "resume": masquer(note["resume"].strip()),
-        "temps_sans_copilot_min": estime, "annote_le": datetime.now().astimezone().isoformat(timespec="seconds")}
-    ecrire_json(dossier_donnees() / "annotations.json", notes)
-    print(f"Session {s.id[:13]} enregistrée.")
+        "status": note["status"], "title": mask(note["title"].strip()), "summary": mask(note["summary"].strip()),
+        "time_without_copilot_min": estimate, "annotated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+    write_json(data_dir() / "annotations.json", notes)
+    print(f"Session {s.id[:13]} saved.")
 
 
-def cmd_annotate_mois(args, _config):
-    cle, libelle, _ = periode_mois(args.mois)
-    texte = dico(lire_json(Path(args.fichier), None)).get("synthese")
-    if not isinstance(texte, str) or not texte.strip():
-        sys.exit("Note refusée : « synthese » est obligatoire.")
-    notes = charger_notes()
-    notes["mois"][cle] = masquer(texte.strip())
-    ecrire_json(dossier_donnees() / "annotations.json", notes)
-    print(f"Synthèse de {libelle} enregistrée.")
+def cmd_annotate_month(args, _config):
+    key, label, _ = month_period(args.month)
+    text = as_dict(read_json(Path(args.file), None)).get("summary")
+    if not isinstance(text, str) or not text.strip():
+        sys.exit('Note rejected: "summary" is required.')
+    notes = load_notes()
+    notes["months"][key] = mask(text.strip())
+    write_json(data_dir() / "annotations.json", notes)
+    print(f"Summary for {label} saved.")
 
 
-def analyser(sessions: list, notes: dict, config: dict, periode, depots: Depots) -> dict:
-    """Calcule tous les chiffres du rapport. Le rendu HTML ne fait que les afficher."""
-    plafond = timedelta(minutes=config["plafond_pause_min"])
-    fiches = []
+def analyse(sessions: list, notes: dict, config: dict, period, repos: Repos) -> dict:
+    """Computes every figure in the report. The HTML rendering only displays them."""
+    cap = timedelta(minutes=config["pause_cap_min"])
+    cards = []
     for s in sessions:
-        if not active(s, periode):
+        if not active(s, period):
             continue
-        commits = [c for c in depots.commits(s) if periode[0] <= c["date"] < periode[1] + MARGE_COMMIT]
+        commits = [c for c in repos.commits(s) if period[0] <= c["date"] < period[1] + COMMIT_MARGIN]
         note = notes["sessions"].get(s.id)
-        humain = s.intervalles_humains(plafond)
-        f = {"s": s, "note": note, "humain_iv": humain, "agent_iv": s.intervalles_agent(),
-             "humain": minutes(humain, periode), "agent": minutes(s.intervalles_agent(), periode),
-             "credits": credits_periode(s, periode), "commits": commits,
-             "prs": depots.pull_requests(s, commits),
-             "prompts": sum(periode[0] <= t["debut"] < periode[1] for t in s.tours),
-             "debut": min(t["debut"] for t in s.tours if periode[0] <= t["debut"] < periode[1]),
-             "gain": None, "gain_autre_mois": False}
+        human = s.human_intervals(cap)
+        f = {"s": s, "note": note, "human_iv": human, "agent_iv": s.agent_intervals(),
+             "human": minutes(human, period), "agent": minutes(s.agent_intervals(), period),
+             "credits": period_credits(s, period), "commits": commits,
+             "prs": repos.pull_requests(s, commits),
+             "prompts": sum(period[0] <= t["start"] < period[1] for t in s.turns),
+             "start": min(t["start"] for t in s.turns if period[0] <= t["start"] < period[1]),
+             "gain": None, "gain_other_month": False}
         if note:
-            # une session abandonnée n'a rien fait gagner : son temps humain est une perte
-            estime = 0 if note["statut"] == "abandonne" else note.get("temps_sans_copilot_min")
-            if estime is not None:
-                if max(t["debut"] for t in s.tours) < periode[1]:
-                    f["gain"] = estime - minutes(humain)    # session entière, comptée une seule fois
+            # an abandoned session saved nothing: its human time is a loss
+            estimate = 0 if note["status"] == "abandoned" else note.get("time_without_copilot_min")
+            if estimate is not None:
+                if max(t["start"] for t in s.turns) < period[1]:
+                    f["gain"] = estimate - minutes(human)    # whole session, counted once
                 else:
-                    f["gain_autre_mois"] = True
-        fiches.append(f)
+                    f["gain_other_month"] = True
+        cards.append(f)
 
-    def resumer(lot):
-        credits = [f["credits"] for f in lot if f["credits"] is not None]
-        gains = [f["gain"] for f in lot if f["gain"] is not None]
-        return {"sessions": len(lot),
-                "humain": minutes([i for f in lot for i in f["humain_iv"]], periode),
-                "agent": minutes([i for f in lot for i in f["agent_iv"]], periode),
+    def summarise(batch):
+        credits = [f["credits"] for f in batch if f["credits"] is not None]
+        gains = [f["gain"] for f in batch if f["gain"] is not None]
+        return {"sessions": len(batch),
+                "human": minutes([i for f in batch for i in f["human_iv"]], period),
+                "agent": minutes([i for f in batch for i in f["agent_iv"]], period),
                 "credits": sum(credits) if credits else None,
-                "sans_credits": len(lot) - len(credits),
-                "partiels": sum(f["credits"] is not None and not f["s"].credits_complets for f in lot),
-                "commits": len({c["hash"] for f in lot for c in f["commits"]}),
-                "prs": len({p["url"] for f in lot for p in f["prs"]}),
+                "no_credits": len(batch) - len(credits),
+                "partial_credits": sum(f["credits"] is not None and not f["s"].credits_complete for f in batch),
+                "commits": len({c["hash"] for f in batch for c in f["commits"]}),
+                "prs": len({p["url"] for f in batch for p in f["prs"]}),
                 "gain": sum(gains) if gains else None, "gain_n": len(gains)}
 
-    projets: dict = {}
-    for f in fiches:
-        projets.setdefault(f["s"].projet, []).append(f)
-    return {"fiches": fiches, "total": resumer(fiches),
-            "projets": sorted(((n, resumer(l)) for n, l in projets.items()),
-                              key=lambda x: -(x[1]["credits"] or 0)),
-            "statuts": {k: sum(bool(f["note"]) and f["note"]["statut"] == k for f in fiches) for k in STATUTS},
-            "a_decrire": sum(not f["note"] for f in fiches),
-            "fins_inconnues": sum(f["s"].fins_inconnues for f in fiches)}
+    projects: dict = {}
+    for f in cards:
+        projects.setdefault(f["s"].project, []).append(f)
+    return {"cards": cards, "total": summarise(cards),
+            "projects": sorted(((n, summarise(b)) for n, b in projects.items()),
+                               key=lambda x: -(x[1]["credits"] or 0)),
+            "statuses": {k: sum(bool(f["note"]) and f["note"]["status"] == k for f in cards) for k in STATUSES},
+            "to_describe": sum(not f["note"] for f in cards),
+            "unknown_ends": sum(f["s"].unknown_ends for f in cards)}
 
 
 def cmd_report(args, config):
-    cle, libelle, periode = periode_mois(args.mois)
-    notes, depots = charger_notes(), Depots()
-    r = analyser(charger_sessions(), notes, config, periode, depots)
-    if not r["fiches"]:
-        sys.exit(f"Aucune session Copilot trouvée pour {libelle} : rapport non créé.")
-    sortie = Path(args.sortie) if args.sortie else dossier_donnees() / "rapports" / f"copilot-{cle}.html"
-    sortie.parent.mkdir(parents=True, exist_ok=True)
-    sortie.write_text(rendre(r, libelle, notes["mois"].get(cle), config, periode, bool(depots.sans_pr)), encoding="utf-8")
+    key, label, period = month_period(args.month)
+    notes, repos = load_notes(), Repos()
+    r = analyse(load_sessions(), notes, config, period, repos)
+    if not r["cards"]:
+        sys.exit(f"No Copilot session found for {label}: report not created.")
+    output = Path(args.output) if args.output else data_dir() / "reports" / f"copilot-{key}.html"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(render(r, label, notes["months"].get(key), config, period, bool(repos.no_pr)), encoding="utf-8")
     t = r["total"]
-    print(f"Rapport créé : {sortie}")
-    print(f"{t['sessions']} sessions, temps humain {duree(t['humain'])}, coût {usd(t['credits'])}")
-    if r["a_decrire"]:
-        print(f"Attention : {r['a_decrire']} session(s) restent à décrire.")
-    if t["sans_credits"] or t["partiels"]:
-        print(f"Attention : coût absent pour {t['sans_credits']} session(s), incomplet pour {t['partiels']}.")
+    print(f"Report created: {output}")
+    print(f"{t['sessions']} sessions, human time {duration(t['human'])}, cost {usd(t['credits'])}")
+    if r["to_describe"]:
+        print(f"Warning: {r['to_describe']} session(s) still to describe.")
+    if t["no_credits"] or t["partial_credits"]:
+        print(f"Warning: cost missing for {t['no_credits']} session(s), incomplete for {t['partial_credits']}.")
 
 
-# --------------------------------------------------------------------------- rendu HTML
+# --------------------------------------------------------------------------- HTML rendering
 
 CSS = """
-:root{--fond:#f9f9f7;--carte:#fff;--encre:#0b0b0b;--encre2:#52514e;--trait:#e1e0d9;--barre:#2a78d6;--alerte:#fdf3dc}
-*{box-sizing:border-box}body{margin:0;background:var(--fond);color:var(--encre);font:16px/1.5 system-ui,"Segoe UI",sans-serif}
+:root{--bg:#f9f9f7;--card:#fff;--ink:#0b0b0b;--ink2:#52514e;--line:#e1e0d9;--bar:#2a78d6;--warn:#fdf3dc}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,"Segoe UI",sans-serif}
 main{max-width:960px;margin:0 auto;padding:40px 24px}h1{font-size:30px;line-height:1.2;margin:0 0 4px}
-h2{font-size:20px;margin:36px 0 12px}h3{font-size:17px;margin:0}p{margin:0 0 10px}.sous{color:var(--encre2)}
+h2{font-size:20px;margin:36px 0 12px}h3{font-size:17px;margin:0}p{margin:0 0 10px}.sub{color:var(--ink2)}
 .intro{font-size:18px;margin:20px 0;max-width:70ch;white-space:pre-line}
 .kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:24px 0}
-.kpi div,.fiche{background:var(--carte);border:1px solid var(--trait);border-radius:8px;padding:16px}
-.kpi b{display:block;font-size:26px;line-height:1.25;font-weight:600}.kpi span{display:block}.kpi small,.note{color:var(--encre2);font-size:14px}
-.defile{overflow-x:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
-th,td{padding:8px 10px;border-bottom:1px solid var(--trait);text-align:right;white-space:nowrap}
-th:first-child,td:first-child{text-align:left;white-space:normal}th{font-size:14px;font-weight:600;color:var(--encre2)}
-.b{display:inline-block;height:10px;background:var(--barre);border-radius:0 4px 4px 0;vertical-align:middle}.piste{display:inline-block;width:90px;margin-right:12px;text-align:left}
-.alerte{background:var(--alerte);border-radius:8px;padding:12px 16px;margin:16px 0}
-.fiche{margin:0 0 14px;break-inside:avoid}.tete{display:flex;justify-content:space-between;gap:16px;align-items:baseline}
-.statut{border:1px solid var(--trait);border-radius:20px;padding:2px 10px;font-size:14px;white-space:nowrap}
-.mesures{display:flex;flex-wrap:wrap;gap:4px 24px;margin:10px 0;font-size:15px}ul{margin:6px 0 0;padding-left:20px}li{overflow-wrap:anywhere}
-a{color:#1c5cab}.methode li{margin-bottom:6px}
-@media print{:root{--fond:#fff}body{font-size:12px}main{padding:0;max-width:none}.annexe{break-before:page}.kpi{grid-template-columns:repeat(4,1fr)}
-.kpi b{font-size:20px}.kpi small,.note,th,.statut{font-size:11px}.mesures{font-size:12px}.intro{font-size:14px}h2{margin-top:22px}.b{print-color-adjust:exact;-webkit-print-color-adjust:exact}@page{margin:15mm}}
+.kpi div,.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px}
+.kpi b{display:block;font-size:26px;line-height:1.25;font-weight:600}.kpi span{display:block}.kpi small,.note{color:var(--ink2);font-size:14px}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th:first-child,td:first-child{text-align:left;white-space:normal}th{font-size:14px;font-weight:600;color:var(--ink2)}
+.b{display:inline-block;height:10px;background:var(--bar);border-radius:0 4px 4px 0;vertical-align:middle}.track{display:inline-block;width:90px;margin-right:12px;text-align:left}
+.warn{background:var(--warn);border-radius:8px;padding:12px 16px;margin:16px 0}
+.card{margin:0 0 14px;break-inside:avoid}.head{display:flex;justify-content:space-between;gap:16px;align-items:baseline}
+.status{border:1px solid var(--line);border-radius:20px;padding:2px 10px;font-size:14px;white-space:nowrap}
+.measures{display:flex;flex-wrap:wrap;gap:4px 24px;margin:10px 0;font-size:15px}ul{margin:6px 0 0;padding-left:20px}li{overflow-wrap:anywhere}
+a{color:#1c5cab}.method li{margin-bottom:6px}
+@media print{:root{--bg:#fff}body{font-size:12px}main{padding:0;max-width:none}.appendix{break-before:page}.kpi{grid-template-columns:repeat(4,1fr)}
+.kpi b{font-size:20px}.kpi small,.note,th,.status{font-size:11px}.measures{font-size:12px}.intro{font-size:14px}h2{margin-top:22px}.b{print-color-adjust:exact;-webkit-print-color-adjust:exact}@page{margin:15mm}}
 """
 
 
-def rendre(r, libelle, synthese, config, periode, sans_pr) -> str:
+def render(r, label, summary, config, period, no_pr) -> str:
     e = lambda x: html.escape(str(x), quote=True)
-    pluriel = lambda n, mot: f"{fr(n)} {mot}{'s' if n > 1 else ''}"
-    t, st = r["total"], r["statuts"]
+    plural = lambda n, word: f"{num(n)} {word}{'s' if n != 1 else ''}"
+    signed = lambda mn: ("+" if mn >= 0.5 else "") + duration(mn)
+    t, st = r["total"], r["statuses"]
     o = []
-    nom = f"{e(config['nom'])} · " if config["nom"] else ""
-    o.append(f"<h1>Usage de GitHub Copilot, {e(libelle)}</h1>")
-    encours = " · mois en cours, chiffres provisoires" if datetime.now().astimezone() < periode[1] else ""
-    o.append(f'<p class="sous">{nom}généré le {datetime.now():%d/%m/%Y}{encours}</p>')
-    if synthese:
-        o.append(f'<p class="intro">{e(synthese)}</p>')
+    name = f"{e(config['name'])} · " if config["name"] else ""
+    o.append(f"<h1>GitHub Copilot usage, {e(label)}</h1>")
+    ongoing = " · month in progress, provisional figures" if datetime.now().astimezone() < period[1] else ""
+    o.append(f'<p class="sub">{name}generated on {datetime.now():%Y-%m-%d}{ongoing}</p>')
+    if summary:
+        o.append(f'<p class="intro">{e(summary)}</p>')
 
-    cout_note = "valeur des AI credits consommés, au tarif public"
-    manques = []
-    if t["sans_credits"]:
-        manques.append(f"absent pour {pluriel(t['sans_credits'], 'session')}")
-    if t["partiels"]:
-        manques.append(f"incomplet pour {pluriel(t['partiels'], 'session')}")
-    if manques:
-        cout_note += ". Minimum : coût " + " et ".join(manques)
+    cost_note = "value of the AI credits used, at public price"
+    gaps = []
+    if t["no_credits"]:
+        gaps.append(f"missing for {plural(t['no_credits'], 'session')}")
+    if t["partial_credits"]:
+        gaps.append(f"incomplete for {plural(t['partial_credits'], 'session')}")
+    if gaps:
+        cost_note += ". Lower bound: cost " + " and ".join(gaps)
     if t["gain"] is None:
-        gain, gain_note = "non estimé", "aucune estimation déclarée"
+        gain, gain_note = "not estimated", "no estimate given"
     else:
-        gain = ("+" if t["gain"] >= 0.5 else "") + duree(t["gain"])
-        gain_note = f"hypothèse déclarée sur {fr(t['gain_n'])} session{'s' if t['gain_n'] > 1 else ''} sur {fr(t['sessions'])}"
-    detail = [pluriel(n, k) for k, n in (("aboutie", st["abouti"]), ("partielle", st["partiel"]),
-                                         ("abandonnée", st["abandonne"])) if n]
-    if r["a_decrire"]:
-        detail.append(f"{r['a_decrire']} à décrire")
+        gain = signed(t["gain"])
+        gain_note = f"assumption given for {num(t['gain_n'])} of {plural(t['sessions'], 'session')}"
+    detail = [f"{num(st[k])} {k}" for k in STATUSES if st[k]]
+    if r["to_describe"]:
+        detail.append(f"{r['to_describe']} to describe")
     o.append('<div class="kpi">')
-    for titre, valeur, note in (
-            ("Sessions", fr(t["sessions"]), ", ".join(detail)),
-            ("Temps humain actif", duree(t["humain"]), f"l'agent a travaillé {duree(t['agent'])}"),
-            ("Coût Copilot", usd(t["credits"]), cout_note),
-            ("Gain de temps estimé", gain, gain_note)):
-        o.append(f"<div><span>{titre}</span><b>{e(valeur)}</b><small>{e(note)}</small></div>")
+    for title, value, note in (
+            ("Sessions", num(t["sessions"]), ", ".join(detail)),
+            ("Active human time", duration(t["human"]), f"the agent worked {duration(t['agent'])}"),
+            ("Copilot cost", usd(t["credits"]), cost_note),
+            ("Estimated time saved", gain, gain_note)):
+        o.append(f"<div><span>{title}</span><b>{e(value)}</b><small>{e(note)}</small></div>")
     o.append("</div>")
-    if r["a_decrire"]:
-        o.append(f'<p class="alerte">{pluriel(r["a_decrire"], "session")} sans description : '
-                 "le coût et le temps sont comptés, mais pas le résultat.</p>")
+    if r["to_describe"]:
+        o.append(f'<p class="warn">{plural(r["to_describe"], "session")} without a description: '
+                 "cost and time are counted, but not the outcome.</p>")
 
-    faits = [f for f in r["fiches"] if f["note"] and f["note"]["statut"] == "abouti"]
-    if faits:
-        o.append("<h2>Ce qui a été réalisé</h2><ul>")
-        o += [f"<li>{e(f['note']['titre'])} <span class=\"note\">({e(f['s'].projet)})</span></li>" for f in faits]
+    done = [f for f in r["cards"] if f["note"] and f["note"]["status"] == "done"]
+    if done:
+        o.append("<h2>What was delivered</h2><ul>")
+        o += [f"<li>{e(f['note']['title'])} <span class=\"note\">({e(f['s'].project)})</span></li>" for f in done]
         o.append("</ul>")
 
-    o.append('<h2>Par projet</h2><div class="defile"><table><thead><tr><th scope="col">Projet</th><th scope="col">Sessions</th>'
-             '<th scope="col">Temps humain</th><th scope="col">Commits</th><th scope="col">PR</th><th scope="col">Coût</th></tr></thead><tbody>')
-    maxi = max((p["credits"] or 0 for _, p in r["projets"]), default=0)
-    for nom_p, p in r["projets"]:
-        larg = round(90 * (p["credits"] or 0) / maxi) if maxi else 0
-        barre = f'<span class="piste"><i class="b" style="width:{larg}px"></i></span>'
-        o.append(f"<tr><td>{e(nom_p)}</td><td>{p['sessions']}</td><td>{duree(p['humain'])}</td><td>{p['commits']}</td>"
-                 f"<td>{'–' if sans_pr and not p['prs'] else p['prs']}</td><td>{barre}{e(usd(p['credits']))}</td></tr>")
+    o.append('<h2>By project</h2><div class="scroll"><table><thead><tr><th scope="col">Project</th><th scope="col">Sessions</th>'
+             '<th scope="col">Human time</th><th scope="col">Commits</th><th scope="col">PRs</th><th scope="col">Cost</th></tr></thead><tbody>')
+    top = max((p["credits"] or 0 for _, p in r["projects"]), default=0)
+    for project, p in r["projects"]:
+        width = round(90 * (p["credits"] or 0) / top) if top else 0
+        bar = f'<span class="track"><i class="b" style="width:{width}px"></i></span>'
+        o.append(f"<tr><td>{e(project)}</td><td>{p['sessions']}</td><td>{duration(p['human'])}</td><td>{p['commits']}</td>"
+                 f"<td>{'–' if no_pr and not p['prs'] else p['prs']}</td><td>{bar}{e(usd(p['credits']))}</td></tr>")
     o.append("</tbody></table></div>")
 
     if t["gain"] is not None:
-        o.append("<h2>Retour estimé</h2>")
-        o.append(f"<p>Selon les estimations déclarées, Copilot a représenté <strong>{e(duree(t['gain']))}</strong> de gain net : "
-                 "temps qu'aurait pris le travail sans Copilot, moins le temps humain réellement passé. "
-                 "Les sessions abandonnées sont déduites.</p>")
-        taux, change = config["taux_horaire_eur"], config["eur_par_usd"]
-        if taux and change and t["credits"] is not None:
-            valeur, cout = t["gain"] / 60 * taux, t["credits"] * USD_PAR_CREDIT * change
-            o.append(f"<p>Au taux de {e(fr(taux, 2))} € par heure, ce temps vaut <strong>{e(fr(valeur))} €</strong>, "
-                     f"pour {e(fr(cout, 2))} € de crédits sur l'ensemble du mois.</p>")
-        o.append('<p class="note">C\'est une hypothèse et non une mesure : elle repose sur l\'appréciation de l\'utilisateur, '
-                 "session par session. Le prix de la licence n'est pas inclus.</p>")
+        o.append("<h2>Estimated return</h2>")
+        o.append(f"<p>Based on the estimates given, Copilot saved a net <strong>{e(duration(t['gain']))}</strong>: "
+                 "the time the work would have taken without Copilot, minus the human time actually spent. "
+                 "Abandoned sessions are deducted.</p>")
+        rate, fx = config["hourly_rate_eur"], config["eur_per_usd"]
+        if rate and fx and t["credits"] is not None:
+            value, cost = t["gain"] / 60 * rate, t["credits"] * USD_PER_CREDIT * fx
+            o.append(f"<p>At €{e(num(rate, 2))} per hour, this time is worth <strong>€{e(num(value))}</strong>, "
+                     f"for €{e(num(cost, 2))} of credits over the whole month.</p>")
+        o.append('<p class="note">This is an assumption, not a measurement: it relies on the user\'s own judgement, '
+                 "session by session. The licence price is not included.</p>")
 
-    o.append('<h2>Comment lire ces chiffres</h2><ul class="methode note">')
-    o.append(f"<li><strong>Temps humain actif</strong> : temps entre la fin d'une réponse et le prompt suivant, plafonné à "
-             f"{e(fr(config['plafond_pause_min']))} min, plus le temps de réponse aux demandes de l'agent. Les minutes passées sur "
-             "plusieurs sessions en parallèle ne comptent qu'une fois dans les totaux. La relecture après la dernière réponse "
-             "n'est pas mesurable et n'est pas comptée.</li>")
-    o.append("<li><strong>Coût</strong> : AI credits enregistrés localement par Copilot, à 0,01 $ le crédit. L'abonnement en inclut "
-             "déjà une partie : ce montant n'est donc pas forcément une dépense supplémentaire. Le rapport d'usage GitHub fait foi.</li>")
-    o.append("<li><strong>Commits</strong> : ceux de l'utilisateur, faits dans le projet pendant une session ou dans les 30 min "
-             "suivantes. Ils accompagnent la session, sans prouver que Copilot en est l'auteur.</li>")
-    if sans_pr:
-        o.append("<li><strong>PR</strong> : certaines n'ont pas pu être lues (« – »), car la commande gh est absente ou non connectée.</li>")
-    if r["fins_inconnues"]:
-        o.append(f"<li>{pluriel(r['fins_inconnues'], 'réponse')} sans heure de fin dans VS Code : le temps humain peut y être surestimé.</li>")
+    o.append('<h2>How to read these figures</h2><ul class="method note">')
+    o.append(f"<li><strong>Active human time</strong>: time between the end of a response and the next prompt, capped at "
+             f"{e(num(config['pause_cap_min']))} min, plus time spent answering the agent's requests. Minutes spent on "
+             "several sessions in parallel count only once in the totals. Reviewing after the last response "
+             "cannot be measured and is not counted.</li>")
+    o.append("<li><strong>Cost</strong>: AI credits recorded locally by Copilot, at $0.01 per credit. The subscription already "
+             "includes some credits, so this amount is not necessarily extra spending. GitHub's usage report is authoritative.</li>")
+    o.append("<li><strong>Commits</strong>: the user's own, made in the project during a session or within the next 30 min. "
+             "They accompany the session, without proving that Copilot wrote them.</li>")
+    if no_pr:
+        o.append("<li><strong>PRs</strong>: some could not be read (“–”) because the gh command is missing or not signed in.</li>")
+    if r["unknown_ends"]:
+        o.append(f"<li>{plural(r['unknown_ends'], 'response')} without an end time in VS Code: human time may be overstated there.</li>")
     o.append("</ul>")
 
-    o.append('<section class="annexe"><h2>Annexe : fiches par session</h2>')
-    for f in r["fiches"]:
+    o.append('<section class="appendix"><h2>Appendix: session cards</h2>')
+    for f in r["cards"]:
         s, n = f["s"], f["note"]
-        o.append(f'<article class="fiche"><div class="tete"><h3>{e(n["titre"] if n else "Session à décrire")}</h3>'
-                 f'<span class="statut">{STATUTS[n["statut"]] if n else "À décrire"}</span></div>')
-        modeles = ", ".join(sorted(s.modeles, key=s.modeles.get, reverse=True)[:3])
-        o.append(f'<p class="note">{f["debut"].astimezone():%d/%m/%Y à %H:%M} · {e(s.projet)} · {s.source}'
-                 f'{" · " + e(modeles) if modeles else ""} · {e(s.id[:13])}</p>')
+        o.append(f'<article class="card"><div class="head"><h3>{e(n["title"] if n else "Session to describe")}</h3>'
+                 f'<span class="status">{STATUSES[n["status"]] if n else "To describe"}</span></div>')
+        models = ", ".join(sorted(s.models, key=s.models.get, reverse=True)[:3])
+        o.append(f'<p class="note">{f["start"].astimezone():%Y-%m-%d %H:%M} · {e(s.project)} · {s.source}'
+                 f'{" · " + e(models) if models else ""} · {e(s.id[:13])}</p>')
         if n:
-            o.append(f'<p style="white-space:pre-line">{e(n["resume"])}</p>')
-        cout = usd(f["credits"]) + (" (incomplet)" if f["credits"] is not None and not s.credits_complets else "")
-        o.append(f'<div class="mesures"><span>Temps humain : <b>{duree(f["humain"])}</b></span><span>Agent : <b>{duree(f["agent"])}</b></span>'
-                 f'<span>Coût : <b>{e(cout)}</b></span><span>{pluriel(f["prompts"], "prompt")}</span>')
+            o.append(f'<p style="white-space:pre-line">{e(n["summary"])}</p>')
+        cost = usd(f["credits"]) + (" (incomplete)" if f["credits"] is not None and not s.credits_complete else "")
+        o.append(f'<div class="measures"><span>Human time: <b>{duration(f["human"])}</b></span><span>Agent: <b>{duration(f["agent"])}</b></span>'
+                 f'<span>Cost: <b>{e(cost)}</b></span><span>{plural(f["prompts"], "prompt")}</span>')
         if f["gain"] is not None:
-            o.append(f'<span>Gain estimé : <b>{"+" if f["gain"] >= 0.5 else ""}{duree(f["gain"])}</b></span>')
+            o.append(f'<span>Estimated time saved: <b>{signed(f["gain"])}</b></span>')
         o.append("</div>")
-        if f["gain_autre_mois"]:
-            o.append('<p class="note">Session poursuivie le mois suivant : son gain est compté dans ce mois-là.</p>')
+        if f["gain_other_month"]:
+            o.append('<p class="note">Session continued the following month: its time saved is counted there.</p>')
         if f["commits"] or f["prs"]:
             o.append("<ul>")
             for p in f["prs"]:
                 url = p["url"] if str(p.get("url", "")).startswith("https://") else "#"
-                etat = {"MERGED": "fusionnée", "OPEN": "ouverte", "CLOSED": "fermée"}.get(p["state"], p["state"])
-                o.append(f'<li>PR <a href="{e(url)}">#{e(p["number"])}</a> {e(p["title"])} ({e(etat)})</li>')
+                state = {"MERGED": "merged", "OPEN": "open", "CLOSED": "closed"}.get(p["state"], p["state"])
+                o.append(f'<li>PR <a href="{e(url)}">#{e(p["number"])}</a> {e(p["title"])} ({e(state)})</li>')
             for c in f["commits"][:8]:
-                o.append(f'<li><code>{e(c["hash"][:7])}</code> {e(c["titre"])}</li>')
+                o.append(f'<li><code>{e(c["hash"][:7])}</code> {e(c["title"])}</li>')
             if len(f["commits"]) > 8:
-                o.append(f"<li>et {pluriel(len(f['commits']) - 8, 'autre')} commits</li>")
+                o.append(f"<li>and {plural(len(f['commits']) - 8, 'more commit')}</li>")
             o.append("</ul>")
         o.append("</article>")
     o.append("</section>")
-    return ('<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            f"<title>Usage de GitHub Copilot, {e(libelle)}</title><style>{CSS}</style></head><body><main>{''.join(o)}</main></body></html>")
+    return ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            f"<title>GitHub Copilot usage, {e(label)}</title><style>{CSS}</style></head><body><main>{''.join(o)}</main></body></html>")
 
 
 def main():
-    for flux in (sys.stdout, sys.stderr):
-        if hasattr(flux, "reconfigure"):
-            flux.reconfigure(encoding="utf-8")
-    p = argparse.ArgumentParser(description="Analyse des sessions GitHub Copilot")
-    sp = p.add_subparsers(dest="commande", required=True)
-    c = sp.add_parser("list", help="lister les sessions du mois")
-    c.add_argument("--mois")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+    p = argparse.ArgumentParser(description="GitHub Copilot session analysis")
+    sp = p.add_subparsers(dest="command", required=True)
+    c = sp.add_parser("list", help="list the month's sessions")
+    c.add_argument("--month")
     c.set_defaults(f=cmd_list)
-    c = sp.add_parser("extract", help="extrait filtré d'une session, pour rédiger son résumé")
+    c = sp.add_parser("extract", help="filtered extract of a session, to write its summary")
     c.add_argument("id")
     c.set_defaults(f=cmd_extract)
-    c = sp.add_parser("annotate", help="enregistrer la description d'une session")
+    c = sp.add_parser("annotate", help="save a session's description")
     c.add_argument("id")
-    c.add_argument("--fichier", required=True)
+    c.add_argument("--file", required=True)
     c.set_defaults(f=cmd_annotate)
-    c = sp.add_parser("annotate-mois", help="enregistrer la synthèse d'un mois")
-    c.add_argument("mois")
-    c.add_argument("--fichier", required=True)
-    c.set_defaults(f=cmd_annotate_mois)
-    c = sp.add_parser("report", help="créer le rapport HTML du mois")
-    c.add_argument("--mois")
-    c.add_argument("--sortie")
+    c = sp.add_parser("annotate-month", help="save a month's summary")
+    c.add_argument("month")
+    c.add_argument("--file", required=True)
+    c.set_defaults(f=cmd_annotate_month)
+    c = sp.add_parser("report", help="create the month's HTML report")
+    c.add_argument("--month")
+    c.add_argument("--output")
     c.set_defaults(f=cmd_report)
     args = p.parse_args()
-    args.f(args, charger_config())
+    args.f(args, load_config())
 
 
 if __name__ == "__main__":
