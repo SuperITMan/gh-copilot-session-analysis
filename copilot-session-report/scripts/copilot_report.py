@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Measures GitHub Copilot sessions (CLI and VS Code) and produces a monthly HTML summary.
+"""Measures GitHub Copilot sessions (CLI and VS Code) and produces HTML reports, for a month or one session.
 
 Python 3.9+, no dependencies. Copilot's logs are read, never modified.
 
-  python copilot_report.py list           [--month YYYY-MM]
-  python copilot_report.py extract        ID
+  python copilot_report.py list           [--month YYYY-MM | --all] [--project P] [--search T] [--sort date|human|prompts]
+  python copilot_report.py extract        ID [--all-turns]
   python copilot_report.py annotate       ID --file note.json
   python copilot_report.py annotate-month YYYY-MM --file note.json
-  python copilot_report.py report         [--month YYYY-MM] [--output file.html]
+  python copilot_report.py report         [--month YYYY-MM | --session ID] [--output file.html]
 """
 from __future__ import annotations
 
@@ -628,20 +628,36 @@ def usd(credits) -> str:
     return "< $0.01" if 0 < v < 0.005 else f"${num(v, 2)}"
 
 
-def cmd_list(args, _config):
-    _, label, period = month_period(args.month)
+def cmd_list(args, config):
+    if args.all:
+        label, period = "all months", None
+    else:
+        _, label, period = month_period(args.month)
     notes = load_notes()["sessions"]
-    rows = [s for s in load_sessions() if active(s, period)]
+    rows = [s for s in load_sessions() if period is None or active(s, period)]
+    if args.project:
+        rows = [s for s in rows if args.project.lower() in s.project.lower()]
+    if args.search:
+        query = args.search.lower()
+        rows = [s for s in rows if any(query in t["prompt"].lower() for t in s.turns)]
+    filters = " matching the filters" if args.project or args.search else ""
     if not rows:
-        print(f"No Copilot session found for {label}.")
+        print(f"No Copilot session found for {label}{filters}.")
         print("Locations read:", copilot_dir() / "session-state", *vscode_dirs(), sep="\n  ")
         return
-    print(f"Sessions in {label}: {len(rows)}\n")
+    cap = timedelta(minutes=config["pause_cap_min"])
+    human = {s.id: minutes(s.human_intervals(cap), period) for s in rows}
+    if args.sort == "human":
+        rows.sort(key=lambda s: -human[s.id])
+    elif args.sort == "prompts":
+        rows.sort(key=lambda s: -len(s.turns))
+    print(f"Sessions in {label}{filters}: {len(rows)}\n")
     for s in rows:
         n = notes.get(s.id)
         state = STATUSES[n["status"]] if n else "TO DESCRIBE"
-        print(f"{s.id[:13]:<14} {s.start.astimezone():%m-%d %H:%M}  {s.source:<12} {state:<11} "
-              f"{len(s.turns):>3} prompt(s)  {usd(period_credits(s, period)):>15}  {s.project}")
+        print(f"{s.id[:13]:<14} {s.start.astimezone():%Y-%m-%d %H:%M}  {s.source:<12} {state:<11} "
+              f"{len(s.turns):>4} prompt(s)  {duration(human[s.id]):>13} human  "
+              f"{usd(period_credits(s, period)):>15}  {s.project}")
 
 
 def cmd_extract(args, _config):
@@ -649,7 +665,7 @@ def cmd_extract(args, _config):
     repos = Repos()
     commits = repos.commits(s)
     turns = s.turns
-    omitted = max(0, len(turns) - 40)
+    omitted = 0 if args.all_turns else max(0, len(turns) - 40)
     if omitted:
         turns = turns[:15] + turns[-25:]
     content = {
@@ -680,12 +696,18 @@ def cmd_annotate(args, _config):
     estimate = note.get("time_without_copilot_min")
     if estimate is not None and number(estimate) is None:
         errors.append('"time_without_copilot_min" must be a number of minutes or null')
+    for key in ("context", "impact"):
+        if note.get(key) is not None and not isinstance(note[key], str):
+            errors.append(f'"{key}" must be text or null')
     if errors:
         sys.exit("Note rejected: " + "; ".join(errors) + ".")
+    optional = {k: mask(note[k].strip()) if isinstance(note.get(k), str) and note[k].strip() else None
+                for k in ("context", "impact")}
     notes = load_notes()
     notes["sessions"][s.id] = {
         "status": note["status"], "title": mask(note["title"].strip()), "summary": mask(note["summary"].strip()),
-        "time_without_copilot_min": estimate, "annotated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+        **optional, "time_without_copilot_min": estimate,
+        "annotated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
     write_json(data_dir() / "annotations.json", notes)
     print(f"Session {s.id[:13]} saved.")
 
@@ -752,7 +774,22 @@ def analyse(sessions: list, notes: dict, config: dict, period, repos: Repos) -> 
             "unknown_ends": sum(f["s"].unknown_ends for f in cards)}
 
 
+def session_period(s: Session) -> tuple:
+    """The whole session, whatever the months it spans."""
+    return (min(s.session_start or s.start, s.start), s.end + COMMIT_MARGIN + timedelta(seconds=1))
+
+
+def print_warnings(r) -> None:
+    t = r["total"]
+    if r["to_describe"]:
+        print(f"Warning: {r['to_describe']} session(s) still to describe.")
+    if t["no_credits"] or t["partial_credits"]:
+        print(f"Warning: cost missing for {t['no_credits']} session(s), incomplete for {t['partial_credits']}.")
+
+
 def cmd_report(args, config):
+    if args.session:
+        return report_session(args, config)
     key, label, period = month_period(args.month)
     notes, repos = load_notes(), Repos()
     r = analyse(load_sessions(), notes, config, period, repos)
@@ -764,10 +801,20 @@ def cmd_report(args, config):
     t = r["total"]
     print(f"Report created: {output}")
     print(f"{t['sessions']} sessions, human time {duration(t['human'])}, cost {usd(t['credits'])}")
-    if r["to_describe"]:
-        print(f"Warning: {r['to_describe']} session(s) still to describe.")
-    if t["no_credits"] or t["partial_credits"]:
-        print(f"Warning: cost missing for {t['no_credits']} session(s), incomplete for {t['partial_credits']}.")
+    print_warnings(r)
+
+
+def report_session(args, config):
+    s = find(load_sessions(), args.session)
+    repos = Repos()
+    r = analyse([s], load_notes(), config, session_period(s), repos)
+    output = Path(args.output) if args.output else data_dir() / "reports" / f"copilot-session-{s.id[:8]}.html"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(render_session(r["cards"][0], config, bool(repos.no_pr)), encoding="utf-8")
+    t = r["total"]
+    print(f"Report created: {output}")
+    print(f"Session {s.id[:13]}: human time {duration(t['human'])}, agent {duration(t['agent'])}, cost {usd(t['credits'])}")
+    print_warnings(r)
 
 
 # --------------------------------------------------------------------------- HTML rendering
@@ -777,7 +824,7 @@ CSS = """
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,"Segoe UI",sans-serif}
 main{max-width:960px;margin:0 auto;padding:40px 24px}h1{font-size:30px;line-height:1.2;margin:0 0 4px}
 h2{font-size:20px;margin:36px 0 12px}h3{font-size:17px;margin:0}p{margin:0 0 10px}.sub{color:var(--ink2)}
-.intro{font-size:18px;margin:20px 0;max-width:70ch;white-space:pre-line}
+.intro{font-size:18px;margin:20px 0;max-width:70ch;white-space:pre-line}.text{max-width:70ch;white-space:pre-line}
 .kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:24px 0}
 .kpi div,.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px}
 .kpi b{display:block;font-size:26px;line-height:1.25;font-weight:600}.kpi span{display:block}.kpi small,.note{color:var(--ink2);font-size:14px}
@@ -795,10 +842,89 @@ a{color:#1c5cab}.method li{margin-bottom:6px}
 """
 
 
+def e(x) -> str:
+    return html.escape(str(x), quote=True)
+
+
+def plural(n, word) -> str:
+    return f"{num(n)} {word}{'s' if n != 1 else ''}"
+
+
+def signed(mn) -> str:
+    return ("+" if mn >= 0.5 else "") + duration(mn)
+
+
+def page(title, body: list) -> str:
+    return ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            f"<title>{e(title)}</title><style>{CSS}</style></head><body><main>{''.join(body)}</main></body></html>")
+
+
+def kpis(items) -> list:
+    o = ['<div class="kpi">']
+    o += [f"<div><span>{title}</span><b>{e(value)}</b><small>{e(note)}</small></div>" for title, value, note in items]
+    return o + ["</div>"]
+
+
+def cost_kpi(t) -> tuple:
+    note = "value of the AI credits used, at public price"
+    gaps = []
+    if t["no_credits"]:
+        gaps.append(f"missing for {plural(t['no_credits'], 'session')}")
+    if t["partial_credits"]:
+        gaps.append(f"incomplete for {plural(t['partial_credits'], 'session')}")
+    if gaps:
+        note += ". Lower bound: cost " + " and ".join(gaps)
+    return "Copilot cost", usd(t["credits"]), note
+
+
+def evidence(f) -> list:
+    if not (f["commits"] or f["prs"]):
+        return []
+    o = ["<ul>"]
+    for p in f["prs"]:
+        url = p["url"] if str(p.get("url", "")).startswith("https://") else "#"
+        state = {"MERGED": "merged", "OPEN": "open", "CLOSED": "closed"}.get(p["state"], p["state"])
+        o.append(f'<li>PR <a href="{e(url)}">#{e(p["number"])}</a> {e(p["title"])} ({e(state)})</li>')
+    for c in f["commits"][:8]:
+        o.append(f'<li><code>{e(c["hash"][:7])}</code> {e(c["title"])}</li>')
+    if len(f["commits"]) > 8:
+        o.append(f"<li>and {plural(len(f['commits']) - 8, 'more commit')}</li>")
+    return o + ["</ul>"]
+
+
+def estimated_return(gain, credits, config, scope) -> list:
+    o = ["<h2>Estimated return</h2>",
+         f"<p>Based on the estimates given, Copilot saved a net <strong>{e(duration(gain))}</strong>: "
+         "the time the work would have taken without Copilot, minus the human time actually spent. "
+         "Abandoned sessions are deducted.</p>"]
+    rate, fx = config["hourly_rate_eur"], config["eur_per_usd"]
+    if rate and fx and credits is not None:
+        value, cost = gain / 60 * rate, credits * USD_PER_CREDIT * fx
+        o.append(f"<p>At €{e(num(rate, 2))} per hour, this time is worth <strong>€{e(num(value))}</strong>, "
+                 f"for €{e(num(cost, 2))} of credits {scope}.</p>")
+    o.append('<p class="note">This is an assumption, not a measurement: it relies on the user\'s own judgement, '
+             "session by session. The licence price is not included.</p>")
+    return o
+
+
+def method(config, no_pr, unknown_ends) -> list:
+    o = ['<h2>How to read these figures</h2><ul class="method note">',
+         f"<li><strong>Active human time</strong>: time between the end of a response and the next prompt, capped at "
+         f"{e(num(config['pause_cap_min']))} min, plus time spent answering the agent's requests. Minutes spent on "
+         "several sessions in parallel count only once in the totals. Reviewing after the last response "
+         "cannot be measured and is not counted.</li>",
+         "<li><strong>Cost</strong>: AI credits recorded locally by Copilot, at $0.01 per credit. The subscription already "
+         "includes some credits, so this amount is not necessarily extra spending. GitHub's usage report is authoritative.</li>",
+         "<li><strong>Commits</strong>: the user's own, made in the project during a session or within the next 30 min. "
+         "They accompany the session, without proving that Copilot wrote them.</li>"]
+    if no_pr:
+        o.append("<li><strong>PRs</strong>: some could not be read (“–”) because the gh command is missing or not signed in.</li>")
+    if unknown_ends:
+        o.append(f"<li>{plural(unknown_ends, 'response')} without an end time in VS Code: human time may be overstated there.</li>")
+    return o + ["</ul>"]
+
+
 def render(r, label, summary, config, period, no_pr) -> str:
-    e = lambda x: html.escape(str(x), quote=True)
-    plural = lambda n, word: f"{num(n)} {word}{'s' if n != 1 else ''}"
-    signed = lambda mn: ("+" if mn >= 0.5 else "") + duration(mn)
     t, st = r["total"], r["statuses"]
     o = []
     name = f"{e(config['name'])} · " if config["name"] else ""
@@ -808,14 +934,6 @@ def render(r, label, summary, config, period, no_pr) -> str:
     if summary:
         o.append(f'<p class="intro">{e(summary)}</p>')
 
-    cost_note = "value of the AI credits used, at public price"
-    gaps = []
-    if t["no_credits"]:
-        gaps.append(f"missing for {plural(t['no_credits'], 'session')}")
-    if t["partial_credits"]:
-        gaps.append(f"incomplete for {plural(t['partial_credits'], 'session')}")
-    if gaps:
-        cost_note += ". Lower bound: cost " + " and ".join(gaps)
     if t["gain"] is None:
         gain, gain_note = "not estimated", "no estimate given"
     else:
@@ -824,14 +942,10 @@ def render(r, label, summary, config, period, no_pr) -> str:
     detail = [f"{num(st[k])} {k}" for k in STATUSES if st[k]]
     if r["to_describe"]:
         detail.append(f"{r['to_describe']} to describe")
-    o.append('<div class="kpi">')
-    for title, value, note in (
-            ("Sessions", num(t["sessions"]), ", ".join(detail)),
-            ("Active human time", duration(t["human"]), f"the agent worked {duration(t['agent'])}"),
-            ("Copilot cost", usd(t["credits"]), cost_note),
-            ("Estimated time saved", gain, gain_note)):
-        o.append(f"<div><span>{title}</span><b>{e(value)}</b><small>{e(note)}</small></div>")
-    o.append("</div>")
+    o += kpis((("Sessions", num(t["sessions"]), ", ".join(detail)),
+               ("Active human time", duration(t["human"]), f"the agent worked {duration(t['agent'])}"),
+               cost_kpi(t),
+               ("Estimated time saved", gain, gain_note)))
     if r["to_describe"]:
         o.append(f'<p class="warn">{plural(r["to_describe"], "session")} without a description: '
                  "cost and time are counted, but not the outcome.</p>")
@@ -853,32 +967,8 @@ def render(r, label, summary, config, period, no_pr) -> str:
     o.append("</tbody></table></div>")
 
     if t["gain"] is not None:
-        o.append("<h2>Estimated return</h2>")
-        o.append(f"<p>Based on the estimates given, Copilot saved a net <strong>{e(duration(t['gain']))}</strong>: "
-                 "the time the work would have taken without Copilot, minus the human time actually spent. "
-                 "Abandoned sessions are deducted.</p>")
-        rate, fx = config["hourly_rate_eur"], config["eur_per_usd"]
-        if rate and fx and t["credits"] is not None:
-            value, cost = t["gain"] / 60 * rate, t["credits"] * USD_PER_CREDIT * fx
-            o.append(f"<p>At €{e(num(rate, 2))} per hour, this time is worth <strong>€{e(num(value))}</strong>, "
-                     f"for €{e(num(cost, 2))} of credits over the whole month.</p>")
-        o.append('<p class="note">This is an assumption, not a measurement: it relies on the user\'s own judgement, '
-                 "session by session. The licence price is not included.</p>")
-
-    o.append('<h2>How to read these figures</h2><ul class="method note">')
-    o.append(f"<li><strong>Active human time</strong>: time between the end of a response and the next prompt, capped at "
-             f"{e(num(config['pause_cap_min']))} min, plus time spent answering the agent's requests. Minutes spent on "
-             "several sessions in parallel count only once in the totals. Reviewing after the last response "
-             "cannot be measured and is not counted.</li>")
-    o.append("<li><strong>Cost</strong>: AI credits recorded locally by Copilot, at $0.01 per credit. The subscription already "
-             "includes some credits, so this amount is not necessarily extra spending. GitHub's usage report is authoritative.</li>")
-    o.append("<li><strong>Commits</strong>: the user's own, made in the project during a session or within the next 30 min. "
-             "They accompany the session, without proving that Copilot wrote them.</li>")
-    if no_pr:
-        o.append("<li><strong>PRs</strong>: some could not be read (“–”) because the gh command is missing or not signed in.</li>")
-    if r["unknown_ends"]:
-        o.append(f"<li>{plural(r['unknown_ends'], 'response')} without an end time in VS Code: human time may be overstated there.</li>")
-    o.append("</ul>")
+        o += estimated_return(t["gain"], t["credits"], config, "over the whole month")
+    o += method(config, no_pr, r["unknown_ends"])
 
     o.append('<section class="appendix"><h2>Appendix: session cards</h2>')
     for f in r["cards"]:
@@ -889,7 +979,9 @@ def render(r, label, summary, config, period, no_pr) -> str:
         o.append(f'<p class="note">{f["start"].astimezone():%Y-%m-%d %H:%M} · {e(s.project)} · {s.source}'
                  f'{" · " + e(models) if models else ""} · {e(s.id[:13])}</p>')
         if n:
-            o.append(f'<p style="white-space:pre-line">{e(n["summary"])}</p>')
+            o.append(f'<p class="text">{e(n["summary"])}</p>')
+            if n.get("impact"):
+                o.append(f'<p class="text"><strong>Value delivered:</strong> {e(n["impact"])}</p>')
         cost = usd(f["credits"]) + (" (incomplete)" if f["credits"] is not None and not s.credits_complete else "")
         o.append(f'<div class="measures"><span>Human time: <b>{duration(f["human"])}</b></span><span>Agent: <b>{duration(f["agent"])}</b></span>'
                  f'<span>Cost: <b>{e(cost)}</b></span><span>{plural(f["prompts"], "prompt")}</span>')
@@ -898,21 +990,55 @@ def render(r, label, summary, config, period, no_pr) -> str:
         o.append("</div>")
         if f["gain_other_month"]:
             o.append('<p class="note">Session continued the following month: its time saved is counted there.</p>')
-        if f["commits"] or f["prs"]:
-            o.append("<ul>")
-            for p in f["prs"]:
-                url = p["url"] if str(p.get("url", "")).startswith("https://") else "#"
-                state = {"MERGED": "merged", "OPEN": "open", "CLOSED": "closed"}.get(p["state"], p["state"])
-                o.append(f'<li>PR <a href="{e(url)}">#{e(p["number"])}</a> {e(p["title"])} ({e(state)})</li>')
-            for c in f["commits"][:8]:
-                o.append(f'<li><code>{e(c["hash"][:7])}</code> {e(c["title"])}</li>')
-            if len(f["commits"]) > 8:
-                o.append(f"<li>and {plural(len(f['commits']) - 8, 'more commit')}</li>")
-            o.append("</ul>")
+        o += evidence(f)
         o.append("</article>")
     o.append("</section>")
-    return ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            f"<title>GitHub Copilot usage, {e(label)}</title><style>{CSS}</style></head><body><main>{''.join(o)}</main></body></html>")
+    return page(f"GitHub Copilot usage, {label}", o)
+
+
+def render_session(f, config, no_pr) -> str:
+    """Report on one whole session, for the work sessions worth presenting on their own."""
+    s, n = f["s"], f["note"]
+    start, end = s.start.astimezone(), s.end.astimezone()
+    span = (f"{start:%Y-%m-%d}, {start:%H:%M}–{end:%H:%M}" if start.date() == end.date()
+            else f"{start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M}")
+    models = ", ".join(sorted(s.models, key=s.models.get, reverse=True)[:3])
+    name = f"{e(config['name'])} · " if config["name"] else ""
+    title = n["title"] if n else "Session to describe"
+    o = [f"<h1>{e(title)}</h1>",
+         f'<p class="sub">{name}{e(s.project)} · {s.source} · {e(span)}{" · " + e(models) if models else ""}'
+         f' · session {e(s.id[:13])} · generated on {datetime.now():%Y-%m-%d}</p>']
+    if n:
+        o.append(f'<p class="sub">Status: <span class="status">{STATUSES[n["status"]]}</span></p>')
+    else:
+        o.append('<p class="warn">This session has not been described yet: time and cost are measured, but not the outcome.</p>')
+
+    if f["gain"] is None:
+        gain, gain_note = "not estimated", "no estimate given"
+    else:
+        gain, gain_note = signed(f["gain"]), "assumption given by the user"
+    files = len({x for t in s.turns for x in t["files"]})
+    commands = sum(len(t["commands"]) for t in s.turns)
+    t = {"no_credits": int(f["credits"] is None), "partial_credits": int(f["credits"] is not None and not s.credits_complete),
+         "credits": f["credits"]}
+    o += kpis((("Active human time", duration(f["human"]), f"the agent worked {duration(f['agent'])}"),
+               cost_kpi(t),
+               ("Estimated time saved", gain, gain_note),
+               ("Work volume", plural(f["prompts"], "prompt"),
+                f"{plural(files, 'file')} changed, {plural(commands, 'command')} run")))
+
+    if n and n.get("context"):
+        o += ["<h2>Context</h2>", f'<p class="text">{e(n["context"])}</p>']
+    if n:
+        o += ["<h2>What was done</h2>", f'<p class="text">{e(n["summary"])}</p>']
+    if n and n.get("impact"):
+        o += ["<h2>Value delivered</h2>", f'<p class="text">{e(n["impact"])}</p>']
+    if f["commits"] or f["prs"]:
+        o += ["<h2>Evidence</h2>"] + evidence(f)
+    if f["gain"] is not None:
+        o += estimated_return(f["gain"], f["credits"], config, "for this session")
+    o += method(config, no_pr, s.unknown_ends)
+    return page(f"Copilot session: {title}", o)
 
 
 def main():
@@ -921,11 +1047,17 @@ def main():
             stream.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser(description="GitHub Copilot session analysis")
     sp = p.add_subparsers(dest="command", required=True)
-    c = sp.add_parser("list", help="list the month's sessions")
-    c.add_argument("--month")
+    c = sp.add_parser("list", help="list sessions, to describe them or find a large one")
+    g = c.add_mutually_exclusive_group()
+    g.add_argument("--month")
+    g.add_argument("--all", action="store_true", help="every month")
+    c.add_argument("--project", help="only projects whose name contains this text")
+    c.add_argument("--search", help="only sessions whose prompts contain this text")
+    c.add_argument("--sort", choices=("date", "human", "prompts"), default="date")
     c.set_defaults(f=cmd_list)
     c = sp.add_parser("extract", help="filtered extract of a session, to write its summary")
     c.add_argument("id")
+    c.add_argument("--all-turns", action="store_true", help="do not omit the middle of long sessions")
     c.set_defaults(f=cmd_extract)
     c = sp.add_parser("annotate", help="save a session's description")
     c.add_argument("id")
@@ -935,8 +1067,10 @@ def main():
     c.add_argument("month")
     c.add_argument("--file", required=True)
     c.set_defaults(f=cmd_annotate_month)
-    c = sp.add_parser("report", help="create the month's HTML report")
-    c.add_argument("--month")
+    c = sp.add_parser("report", help="create the HTML report of a month or of one session")
+    g = c.add_mutually_exclusive_group()
+    g.add_argument("--month")
+    g.add_argument("--session", help="ID of one session: report on the whole session")
     c.add_argument("--output")
     c.set_defaults(f=cmd_report)
     args = p.parse_args()

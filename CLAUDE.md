@@ -1,6 +1,6 @@
 # GitHub Copilot usage report
 
-Copilot skill (`copilot-session-report/`) that measures Copilot CLI and VS Code sessions: active human time, cost in AI credits, outcomes. It produces a monthly HTML summary for senior management.
+Copilot skill (`copilot-session-report/`) that measures Copilot CLI and VS Code sessions: active human time, cost in AI credits, outcomes. It produces HTML reports for senior management: one per month, or one per significant work session.
 
 ## Language
 - Everything in the repo is in English: code, identifiers, CLI options, JSON keys, skill, tests, comments.
@@ -13,6 +13,7 @@ Copilot skill (`copilot-session-report/`) that measures Copilot CLI and VS Code 
 - Human time = interval between the end of a response and the next prompt, capped at 10 min, plus answers to the agent's requests. No double counting across parallel sessions. Agent time is separate.
 - Cost = AI credits only (1 credit = $0.01). Unknown cost: "not available", never 0.
 - Evidence: commits, PRs and declared status (done, partial, abandoned). Estimated saving = the user's own estimate, presented as an assumption.
+- Single-session report: covers the whole session, even across months. Its context (need, stakes) and impact (value, who benefits) come from the user's answers, never inferred; Copilot asks only what the extract does not show.
 - Content read by Copilot: filtered version (prompts, files, commands), secrets masked, no tool outputs.
 - Target workstation: Windows, Python 3.9+, no dependencies.
 
@@ -31,3 +32,4 @@ Run `list` on real logs, note "not available" costs and missing sessions, adapt 
 ## Commands (`py` or `python` on Windows, `python3` on Mac)
 - Tests: `python3 tests/make_fixtures.py` then `python3 tests/check.py`
 - Sessions: `python3 copilot-session-report/scripts/copilot_report.py list --month 2026-11`
+- Largest sessions: `python3 copilot-session-report/scripts/copilot_report.py list --all --sort human`

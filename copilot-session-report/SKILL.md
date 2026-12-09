@@ -1,6 +1,6 @@
 ---
 name: copilot-session-report
-description: Analyses the user's GitHub Copilot sessions (CLI and VS Code) to measure active human time, cost in AI credits and what was delivered, then creates a monthly HTML summary for senior management. Use it to describe a session, review Copilot usage or prepare the monthly report.
+description: Analyses the user's GitHub Copilot sessions (CLI and VS Code) to measure active human time, cost in AI credits and what was delivered, then creates an HTML report for senior management, for a month or for one significant work session. Use it to describe a session, showcase the value of a specific session, review Copilot usage or prepare the monthly report.
 ---
 
 # Copilot usage report
@@ -17,7 +17,7 @@ The script `scripts/copilot_report.py`, in this skill's folder, computes every f
 
 ## Describe sessions
 
-1. List the sessions: `python <skill>/scripts/copilot_report.py list --month YYYY-MM` (without `--month`: current month). Handle those marked `TO DESCRIBE`, or the one the user names.
+1. List the sessions: `python <skill>/scripts/copilot_report.py list --month YYYY-MM` (without `--month`: current month). Handle those marked `TO DESCRIBE`, or the one the user names. For one significant session, follow "Report on one specific session" below.
 2. For each one: `python <skill>/scripts/copilot_report.py extract ID`.
 3. Write:
    - `title`: the outcome, in 12 words at most. "CSV export of invoices added", not "Work on the billing module".
@@ -39,6 +39,36 @@ The script `scripts/copilot_report.py`, in this skill's folder, computes every f
 `python <skill>/scripts/copilot_report.py annotate ID --file note.json`
 
 `status` values: `done`, `partial`, `abandoned`.
+
+## Report on one specific session
+
+Use this for a large work session the user knows brought significant value. The report covers the whole session, even if it spans several months.
+
+1. Find the session. If the user gives an ID, use it. Otherwise run `python <skill>/scripts/copilot_report.py list --all --sort human`, narrowed with `--project NAME` or `--search WORD` (a word from the prompts) if the user mentions a project, a topic or a date. Show the best candidates (date, project, prompts, human time) and let the user confirm which one.
+2. Run `python <skill>/scripts/copilot_report.py extract ID --all-turns`, so the middle of a long session is not left out.
+3. Draft `title` and `summary` as described above.
+4. Ask the user only what the extract cannot show, at most 4 questions at a time. Always ask for the status and the time without Copilot. Then, as needed:
+   - `context`: what was the need, and why did it matter (deadline, blocked team, customer request, risk)?
+   - `impact`: what did the result change, and for whom? Anything measured or observed since (time saved each month, incident avoided, release shipped)?
+   - The outcome, if the extract does not show how the session ended.
+   - What made the work hard, if it helps a non-technical reader see the value.
+   Do not ask about something the extract already answers. Do not suggest answers or fill gaps with assumptions: if the user does not know, leave the field out.
+5. Write `context` and `impact` in 1 to 3 sentences each, from the user's answers only, with the same rules as `summary`. Show the full description to the user for approval, then save it with `annotate`, adding the two fields:
+
+```json
+{
+  "title": "Invoice export rebuilt for the new accounting system",
+  "summary": "...",
+  "context": "...",
+  "impact": "...",
+  "status": "done",
+  "time_without_copilot_min": 480
+}
+```
+
+6. Run `python <skill>/scripts/copilot_report.py report --session ID`, give the report's path and repeat the warnings printed by the script.
+
+`context` and `impact` are optional for every session. When present, `impact` also appears in the monthly report.
 
 ## Create the monthly report
 
