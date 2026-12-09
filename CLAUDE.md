@@ -1,24 +1,33 @@
-# Rapport d'usage GitHub Copilot
+# GitHub Copilot usage report
 
-Skill Copilot (`copilot-session-report/`) qui mesure les sessions Copilot CLI et VS Code : temps humain actif, coût en AI credits, réalisations. Il produit une synthèse HTML mensuelle pour le top management. Répondre en français.
+Copilot skill (`copilot-session-report/`) that measures Copilot CLI and VS Code sessions: active human time, cost in AI credits, outcomes. It produces a monthly HTML summary for senior management.
 
-## Décisions validées par l'utilisateur
-- But : justifier le budget Copilot. Périmètre : ses propres sessions uniquement.
-- Le script Python calcule tous les chiffres ; Copilot ne rédige que les textes.
-- Temps humain = intervalle entre la fin d'une réponse et le prompt suivant, plafonné à 10 min, plus les réponses aux demandes de l'agent. Pas de double comptage entre sessions parallèles. Temps de l'agent à part.
-- Coût = AI credits seulement (1 crédit = 0,01 $). Coût inconnu : « non disponible », jamais 0.
-- Preuves : commits, PR et statut déclaré (abouti, partiel, abandonné). Gain estimé = déclaration de l'utilisateur, présenté comme hypothèse.
-- Contenu relu par Copilot : version filtrée (prompts, fichiers, commandes), secrets masqués, sans sorties d'outils.
-- Poste de travail cible : Windows, Python 3.9+, aucune dépendance.
+## Language
+- Everything in the repo is in English: code, identifiers, CLI options, JSON keys, skill, tests, comments.
+- Reports are always in English. No language option, no translation layer.
+- Secret masking also detects French phrasings ("mot de passe … est"), because prompts may be written in French.
 
-## État
-- Calculs et rendu vérifiés sur des journaux simulés. JAMAIS testé sur de vrais journaux.
-- Sources lues : `~/.copilot/session-state/*/events.jsonl` et `<VS Code User>/workspaceStorage/*/chatSessions/*.jsonl`. Formats internes, susceptibles de changer.
-- VS Code et VS Code Insiders seulement : VSCodium n'est pas pris en charge.
+## Decisions approved by the user
+- Goal: justify the Copilot budget. Scope: the user's own sessions only.
+- The Python script computes every figure; Copilot only writes the text.
+- Human time = interval between the end of a response and the next prompt, capped at 10 min, plus answers to the agent's requests. No double counting across parallel sessions. Agent time is separate.
+- Cost = AI credits only (1 credit = $0.01). Unknown cost: "not available", never 0.
+- Evidence: commits, PRs and declared status (done, partial, abandoned). Estimated saving = the user's own estimate, presented as an assumption.
+- Content read by Copilot: filtered version (prompts, files, commands), secrets masked, no tool outputs.
+- Target workstation: Windows, Python 3.9+, no dependencies.
 
-## Prochaine étape
-Lancer `list` sur de vrais journaux, relever les coûts « non disponible » et les sessions manquantes, adapter la lecture, puis comparer le total d'un mois au rapport d'usage GitHub. Les journaux contiennent des prompts de travail : inspecter les noms de champs, pas les contenus, et ne jamais les modifier.
+## Status
+- Calculations and rendering verified on simulated logs. NEVER tested on real logs.
+- Sources read: `~/.copilot/session-state/*/events.jsonl` and `<VS Code User>/workspaceStorage/*/chatSessions/*.jsonl`. Internal formats, subject to change.
+- VS Code and VS Code Insiders only: VSCodium is not supported.
 
-## Commandes (`py` ou `python` sous Windows, `python3` sur Mac)
-- Tests : `python3 tests/fabrique.py` puis `python3 tests/verifie.py`
-- Sessions : `python3 copilot-session-report/scripts/copilot_report.py list --mois 2026-11`
+## Next step
+Run `list` on real logs, note "not available" costs and missing sessions, adapt the parsing, then compare a month's total with GitHub's usage report. The logs contain work prompts: inspect field names, not contents, and never modify them.
+
+## Commits
+- Follow Conventional Commits: `type(scope): description`, in English, imperative mood (`feat`, `fix`, `refactor`, `test`, `docs`, `chore`…).
+- Mark breaking changes (CLI options, JSON keys, config keys) with `!` and a `BREAKING CHANGE:` footer.
+
+## Commands (`py` or `python` on Windows, `python3` on Mac)
+- Tests: `python3 tests/make_fixtures.py` then `python3 tests/check.py`
+- Sessions: `python3 copilot-session-report/scripts/copilot_report.py list --month 2026-11`
