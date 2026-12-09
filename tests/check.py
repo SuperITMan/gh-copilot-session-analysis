@@ -1,4 +1,4 @@
-import os, sys
+import json, os, sys
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
 from datetime import datetime, timezone
@@ -36,6 +36,42 @@ w = c.analyse([a], {"sessions": {a.id: {"status": "done", "title": "CSV export",
 v("whole session gain", w["gain"], 180.0); v("whole session commits", len(w["commits"]), 1)
 h = c.render_session(w, cfg, False)
 v("session report", all(x in h for x in ("Needed &lt;now&gt;", "Saves a day a month", "Value delivered", "+3 h 00 min", "1 file changed")), True)
+# GitLab: merge requests read with glab, as GitHub pull requests are with gh
+v("forges", [c.forge_of(u) for u in ("git@gitlab.example.com:a/b.git", "https://github.com/a/b", "ssh://git@code.acme.be:22/a/b")],
+  ["gitlab", "github", None])
+real_run, calls = c.run, []
+def fake_run(cmd, folder):
+    if cmd[0] in ("gh", "glab"):
+        calls.append(cmd[0])
+        return json.dumps([{"iid": 7, "title": "CSV export", "web_url": "https://gitlab.example.com/acme/billing/-/merge_requests/7",
+                            "state": "merged", "source_branch": "feature/export", "merged_at": "2026-11-10T10:00:00.000Z",
+                            "description": "token=abc123"}]) if cmd[0] == "glab" else None
+    return real_run(cmd, folder)
+c.run = fake_run
+repos = c.Repos(); commits = repos.commits(a); prs = repos.pull_requests(a, commits)
+v("glab only", calls, ["glab"]); v("merge request", [(c.review_ref(p), p["state"]) for p in prs], [("MR !7", "merged")])
+wd = c.work_done(a, commits, prs)
+v("commit size", (wd["commits_total"]["files"], wd["commits_total"]["insertions"]), (1, 3))
+v("commit body masked", wd["commits"][0]["body"], "Invoices can be exported. password=[SECRET]")
+v("MR description masked", wd["pull_requests"][0]["description"], "token=[SECRET]")
+v("failed tests", wd["commands"], {"tests": {"runs": 2, "failed": 1}})
+v("files relative", wd["files_changed"], [{"path": "src/Export.cs", "edits": 1}])
+c.run = real_run
+v("command kinds", [c.command_kind(x) for x in ("cd app && npm test", "dotnet build", "git commit -m x", "glab mr create",
+                                                  "pip install x", "ls -la", "python x.py")],
+  ["tests", "build", "version control", "pull or merge requests", "dependencies", "exploration", "other"])
+h = c.render_session(c.analyse([a], {"sessions": {}, "months": {}}, cfg, c.session_period(a), c.Repos())["cards"][0], cfg, False)
+# Estimates in hours, days or weeks: 1 day = 8 h, 1 week = 5 days
+v("estimates", [c.parse_estimate(x)[0] for x in ("3 days", "1.5 h", "2 weeks", {"value": 90, "unit": "min"}, "1,5 jours", "2-3 days")],
+  [(3, "days"), (1.5, "hours"), (2, "weeks"), (90, "minutes"), None, None])
+v("estimate minutes", [c.estimate_minutes({"time_without_copilot": {"value": n, "unit": u}}, cfg) for n, u in
+                       ((3, "days"), (1.5, "hours"), (2, "weeks"))] + [c.estimate_minutes({"time_without_copilot_min": 200}, cfg)],
+  [1440, 90, 4800, 200])
+w = c.analyse([a], {"sessions": {a.id: {"status": "done", "title": "t", "summary": "s", "time_without_copilot": {"value": 1, "unit": "days"}}},
+                    "months": {}}, cfg, c.session_period(a), c.Repos())["cards"][0]
+v("gain from days", w["gain"], 480 - 20.0)
+h = c.render_session(w, cfg, False)
+v("days shown", all(x in h for x in ("1 day of work without Copilot", "8 working hours per day", "lines added")), True)
 for raw in ("password=hunter2", 'api_key: "abc def"', "postgres://u:pw@h/db", "Bearer abcdefghijklmnop", "ghp_"+"a"*36,
             "Server=x;Password=Zz9!;", "the password is Sunny12", "le mot de passe est Soleil12"):
     m = c.mask(raw); v("mask "+m, any(x in m for x in ("hunter2","abc def",":pw@","abcdefghij","aaaa","Zz9","Sunny","Soleil")), False)

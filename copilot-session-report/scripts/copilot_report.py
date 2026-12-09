@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Measures GitHub Copilot sessions (CLI and VS Code) and produces HTML reports, for a month or one session.
 
-Python 3.9+, no dependencies. Copilot's logs are read, never modified.
+Python 3.9+, no dependencies. Copilot's logs are read, never modified. Pull requests are read with gh
+(GitHub), merge requests with glab (GitLab).
 
   python copilot_report.py list           [--month YYYY-MM | --all] [--project P] [--search T] [--sort date|human|prompts]
   python copilot_report.py extract        ID [--all-turns]
@@ -33,7 +34,13 @@ DEFAULT_CONFIG = {
     "pause_cap_min": 10,        # maximum time counted between a response and the next prompt
     "hourly_rate_eur": None,    # optional: values the estimated time saved in euros
     "eur_per_usd": None,        # optional: required with hourly_rate_eur
+    "hours_per_day": 8,         # converts estimates given in days or weeks
+    "days_per_week": 5,
 }
+# Estimates of the time without Copilot: the user answers in hours, days or weeks, the script converts.
+ESTIMATE_UNITS = {"minutes": ("min", "mins", "minute", "minutes"), "hours": ("h", "hr", "hrs", "hour", "hours"),
+                  "days": ("d", "day", "days"), "weeks": ("w", "wk", "wks", "week", "weeks")}
+UNIT_NAMES = {alias: unit for unit, aliases in ESTIMATE_UNITS.items() for alias in aliases}
 
 
 # --------------------------------------------------------------------------- helpers
@@ -67,13 +74,56 @@ def load_config() -> dict:
     if not path.exists():
         write_json(path, DEFAULT_CONFIG)
     config = {**DEFAULT_CONFIG, **read_json(path, {})}
-    for key in ("pause_cap_min", "hourly_rate_eur", "eur_per_usd"):
+    for key in ("pause_cap_min", "hourly_rate_eur", "eur_per_usd", "hours_per_day", "days_per_week"):
         v = config[key]
-        if v is None and key != "pause_cap_min":
+        if v is None and key in ("hourly_rate_eur", "eur_per_usd"):
             continue
         if number(v) is None or v <= 0:
             sys.exit(f'config.json: "{key}" must be a positive number.')
+    if config["hours_per_day"] > 24 or config["days_per_week"] > 7:
+        sys.exit('config.json: "hours_per_day" must be 24 at most and "days_per_week" 7 at most.')
     return config
+
+
+def parse_estimate(v):
+    """Reads "3 days", "1.5 h", {"value": 2, "unit": "weeks"}. Returns ((value, unit), None) or (None, error)."""
+    if isinstance(v, dict):
+        value, unit = v.get("value"), v.get("unit")
+    elif isinstance(v, str):
+        m = re.fullmatch(r"\s*(\d+(?:[.,]\d+)?)\s*([A-Za-z]+)\.?\s*", v)
+        if not m:
+            return None, "a single value and a unit, for example \"3 days\""
+        value, unit = float(m.group(1).replace(",", ".")), m.group(2)
+    else:
+        return None, "a value with a unit (hours, days or weeks)"
+    unit = UNIT_NAMES.get(str(unit).lower())
+    if number(value) is None or unit is None:
+        return None, "a positive number with the unit minutes, hours, days or weeks"
+    return (int(value) if float(value).is_integer() else value, unit), None
+
+
+def estimate(note: dict):
+    """(value, unit) of the time the work would have taken without Copilot, or None."""
+    e = note.get("time_without_copilot")
+    if isinstance(e, dict) and number(e.get("value")) is not None and e.get("unit") in ESTIMATE_UNITS:
+        return e["value"], e["unit"]
+    if number(note.get("time_without_copilot_min")) is not None:   # notes saved before units were supported
+        return note["time_without_copilot_min"], "minutes"
+    return None
+
+
+def estimate_minutes(note: dict, config: dict):
+    e = estimate(note)
+    if e is None:
+        return None
+    hours = {"minutes": 1 / 60, "hours": 1, "days": config["hours_per_day"],
+             "weeks": config["hours_per_day"] * config["days_per_week"]}[e[1]]
+    return e[0] * hours * 60
+
+
+def estimate_text(note: dict) -> str:
+    value, unit = estimate(note)
+    return f"{qty(value)} {unit[:-1] if value == 1 else unit}"
 
 
 def load_notes() -> dict:
@@ -155,7 +205,7 @@ class Session:
 
     def add_turn(self, start, prompt):
         self.turns.append({"start": start, "end": start, "prompt": prompt or "",
-                           "waits": [], "files": [], "commands": []})
+                           "waits": [], "files": [], "commands": [], "failed": []})
 
     @property
     def start(self):
@@ -245,6 +295,7 @@ def files_and_commands(args) -> tuple:
 def read_cli(path: Path, ids: set, seen_calls: set):
     s = Session(path.parent.name, "Copilot CLI")
     waits: dict = {}
+    calls: dict = {}                    # toolCallId -> (turn, commands), to spot failed commands
     total, base, call_sum = 0.0, 0.0, 0.0
     has_calls = foreign_calls = False
     last_cumulative = last_response = None
@@ -316,8 +367,14 @@ def read_cli(path: Path, ids: set, seen_calls: set):
                         f, c = ([p] if isinstance(p, str) and not is_view else []), []
                     turn["files"] += f
                     turn["commands"] += c
-                elif kind == "tool.execution_complete" and turn and data.get("toolCallId") in waits:
-                    turn["waits"].append((waits.pop(data["toolCallId"]), when))
+                    if c:
+                        calls[data.get("toolCallId")] = (turn, c)
+                elif kind == "tool.execution_complete":
+                    if turn and data.get("toolCallId") in waits:
+                        turn["waits"].append((waits.pop(data["toolCallId"]), when))
+                    done = calls.pop(data.get("toolCallId"), None)
+                    if done and data.get("success") is False:   # field name not yet checked on real logs
+                        done[0]["failed"] += done[1]
 
             if kind == "session.usage_record":
                 u = as_dict(data.get("usage"))
@@ -478,6 +535,9 @@ def read_vscode(path: Path, folder):
                 cmd = terminal.get("command") or as_dict(terminal.get("commandLine")).get("original")
                 if isinstance(cmd, str):
                     turn["commands"].append(cmd)
+                    code = terminal.get("exitCode", as_dict(terminal.get("terminalCommandState")).get("exitCode"))
+                    if number(code) and code != 0:              # field name not yet checked on real logs
+                        turn["failed"].append(cmd)
     if not s.turns:
         return None
     totals = [c for c in session_totals if c is not None]
@@ -532,9 +592,46 @@ def run(cmd: list, folder: str):
     return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
 
 
+def forge_of(url: str):
+    """Hosting service of a git remote: "github", "gitlab", or None when the host name does not say."""
+    m = re.match(r"^(?:[\w+.-]+://)?(?:[^@/]+@)?([^/:]+)", url.strip())
+    host = m.group(1).lower() if m else ""
+    return "github" if "github" in host else "gitlab" if "gitlab" in host else None
+
+
+# Pull requests (GitHub, gh) and merge requests (GitLab, glab) are read the same way, then normalised.
+REVIEW_COMMANDS = {
+    "github": ["gh", "pr", "list", "--author", "@me", "--state", "all", "--limit", "200", "--json",
+               "number,title,url,state,headRefName,createdAt,closedAt,mergedAt,body"],
+    "gitlab": ["glab", "api", "projects/:id/merge_requests", "-X", "GET", "-f", "scope=created_by_me",
+               "-f", "state=all", "-f", "per_page=100", "-f", "order_by=updated_at"],
+}
+
+
+def normalise_reviews(forge: str, items) -> list:
+    res = []
+    for r in items if isinstance(items, list) else []:
+        if not isinstance(r, dict):
+            continue
+        if forge == "github":
+            res.append({"kind": "PR", "number": r.get("number"), "title": r.get("title"), "url": r.get("url"),
+                        "state": str(r.get("state") or "").lower(), "branch": r.get("headRefName"),
+                        "closed": r.get("closedAt") or r.get("mergedAt"), "body": r.get("body")})
+        else:
+            res.append({"kind": "MR", "number": r.get("iid"), "title": r.get("title"), "url": r.get("web_url"),
+                        "state": {"opened": "open", "locked": "open"}.get(r.get("state"), str(r.get("state") or "")),
+                        "branch": r.get("source_branch"), "closed": r.get("closed_at") or r.get("merged_at"),
+                        "body": r.get("description")})
+    return res
+
+
+def review_ref(r) -> str:
+    return f"{r['kind']} {'#' if r['kind'] == 'PR' else '!'}{r['number']}"
+
+
 class Repos:
     def __init__(self):
-        self.roots, self.prs, self.no_pr = {}, {}, set()
+        self.roots, self.prs, self.no_pr, self.forges = {}, {}, set(), {}
 
     def root(self, folder):
         if folder not in self.roots:
@@ -543,6 +640,7 @@ class Repos:
         return self.roots[folder]
 
     def commits(self, s: Session) -> list:
+        """The user's commits during the session, with their message body and size."""
         root = self.root(s.folder)
         if not root:
             return []
@@ -551,36 +649,60 @@ class Repos:
             return []
         raw = run(["git", "log", "--branches", "--source", "--no-merges", "--fixed-strings", f"--author=<{author}>",
                    f"--since={s.start.isoformat()}", f"--until={(s.end + COMMIT_MARGIN).isoformat()}",
-                   "--format=%H%x1f%cI%x1f%S%x1f%s"], root) or ""
+                   "--numstat", "--format=%x1e%H%x1f%cI%x1f%S%x1f%s%x1f%b%x1d"], root) or ""
         res = []
-        for line in raw.splitlines():
-            fields = line.split("\x1f", 3)
-            when = iso_date(fields[1]) if len(fields) == 4 else None
-            if when and any(t["start"] <= when <= t["end"] + COMMIT_MARGIN for t in s.turns):
-                res.append({"hash": fields[0], "date": when, "title": mask(fields[3]),
-                            "branch": fields[2].replace("refs/heads/", "")})
+        for record in raw.split("\x1e")[1:]:
+            head, _, stats = record.partition("\x1d")
+            fields = head.split("\x1f", 4)
+            when = iso_date(fields[1]) if len(fields) == 5 else None
+            if not (when and any(t["start"] <= when <= t["end"] + COMMIT_MARGIN for t in s.turns)):
+                continue
+            changes = [re.match(r"^(\d+|-)\t(\d+|-)\t(.+)$", x) for x in stats.splitlines()]
+            changes = [m for m in changes if m]
+            res.append({"hash": fields[0], "date": when, "title": mask(fields[3]), "body": mask(fields[4].strip()),
+                        "branch": fields[2].replace("refs/heads/", ""), "files": [m.group(3) for m in changes],
+                        "insertions": sum(int(m.group(1)) for m in changes if m.group(1) != "-"),
+                        "deletions": sum(int(m.group(2)) for m in changes if m.group(2) != "-")})
         return res
+
+    def forge(self, root):
+        if root not in self.forges:
+            remote = (run(["git", "remote"], root) or "").split()
+            name = "origin" if "origin" in remote else (remote[0] if remote else None)
+            url = (run(["git", "remote", "get-url", name], root) or "") if name else ""
+            self.forges[root] = (forge_of(url), bool(url.strip()))
+        return self.forges[root]
+
+    def reviews(self, root) -> list:
+        """The user's pull requests (GitHub) or merge requests (GitLab) in this repository."""
+        if root not in self.prs:
+            forge, has_remote = self.forge(root)
+            self.prs[root] = []
+            if not has_remote:
+                return []               # local repository: nothing to look up
+            for name in [forge] if forge else ["github", "gitlab"]:
+                raw = run(REVIEW_COMMANDS[name], root)
+                try:
+                    items = json.loads(raw) if raw else None
+                except ValueError:
+                    items = None
+                if isinstance(items, list):
+                    self.prs[root] = normalise_reviews(name, items)
+                    break
+            else:
+                self.no_pr.add(root)    # gh or glab missing, not signed in, or unknown host
+        return self.prs[root]
 
     def pull_requests(self, s: Session, commits: list) -> list:
         root = self.root(s.folder)
         if not root:
             return []
-        if root not in self.prs:
-            raw = run(["gh", "pr", "list", "--author", "@me", "--state", "all", "--limit", "200", "--json",
-                       "number,title,url,state,headRefName,createdAt,closedAt"], root)
-            try:
-                self.prs[root] = json.loads(raw) if raw else []
-            except ValueError:
-                raw = None
-                self.prs[root] = []
-            if raw is None:
-                self.no_pr.add(root)
         branches = ({c["branch"] for c in commits} | s.branches) - {"main", "master", "develop"}
         res = []
-        for pr in self.prs[root]:
-            closed = iso_date(pr.get("closedAt"))
-            if pr.get("headRefName") in branches and (closed is None or closed >= s.start):
-                res.append({**pr, "title": mask(str(pr.get("title") or ""))})
+        for pr in self.reviews(root):
+            closed = iso_date(pr.get("closed"))
+            if pr.get("branch") in branches and (closed is None or closed >= s.start):
+                res.append({**pr, "title": mask(str(pr.get("title") or "")), "body": mask(str(pr.get("body") or ""))})
         return res
 
 
@@ -614,6 +736,10 @@ def find(sessions: list, prefix: str) -> Session:
 
 def num(v: float, dec=0) -> str:
     return f"{v:,.{dec}f}".replace("-", "−")
+
+
+def qty(v: float) -> str:
+    return num(v, 0 if float(v).is_integer() else 2).rstrip("0") if not float(v).is_integer() else num(v)
 
 
 def duration(mn: float) -> str:
@@ -660,6 +786,98 @@ def cmd_list(args, config):
               f"{usd(period_credits(s, period)):>15}  {s.project}")
 
 
+# First match wins: a command line often chains several tools ("cd app && npm test").
+COMMAND_KINDS = [
+    ("tests", r"\b(pytest|jest|vitest|mocha|karma|phpunit|rspec|unittest|ctest|tox|playwright test|cypress run|"
+              r"(go|cargo|dotnet|swift) test|(npm|pnpm|yarn|bun)( run)? test|(mvnw?|\./mvnw|gradlew?|\./gradlew)\b.*\btest)\b"),
+    ("build", r"\b((npm|pnpm|yarn|bun)( run)? build|(dotnet|cargo|go|swift) build|msbuild|mvnw?|gradlew?|make|cmake|"
+              r"tsc|webpack|vite build|docker build|docker compose build)\b"),
+    ("lint and format", r"\b(eslint|prettier|ruff|black|isort|flake8|pylint|mypy|dotnet format|stylelint|"
+                        r"golangci-lint|clippy|rustfmt|gofmt|(npm|pnpm|yarn)( run)? (lint|format))\b"),
+    ("pull or merge requests", r"(^|[;&|]\s*)(gh|glab)\s"),
+    ("version control", r"(^|[;&|]\s*)git\s"),
+    ("dependencies", r"\b((npm|pnpm|bun) (install|i|ci|add)|yarn (add|install)|pip3? install|poetry (add|install)|"
+                     r"uv (add|pip|sync)|dotnet (add|restore)|nuget|cargo add|go (get|mod)|composer (install|require))\b"),
+    ("run and deploy", r"\b((npm|pnpm|yarn|bun)( run)? (start|dev|serve|deploy)|dotnet run|docker (run|compose up)|"
+                       r"kubectl|terraform|helm|az |aws |gcloud )"),
+    ("exploration", r"^\s*(cd|ls|dir|cat|type|head|tail|less|grep|rg|find|findstr|tree|pwd|wc|"
+                    r"Get-ChildItem|Get-Content|Select-String|Get-Location)\b"),
+]
+COMMAND_KINDS = [(k, re.compile(r, re.I)) for k, r in COMMAND_KINDS]
+
+
+def command_kind(cmd: str) -> str:
+    return next((k for k, r in COMMAND_KINDS if r.search(cmd)), "other")
+
+
+def rel_path(path: str, folder) -> str:
+    """Path inside the project, so that user names in absolute paths are not shown."""
+    norm = lambda x: re.sub(r"^/([A-Za-z]:)", r"\1", x.replace("\\", "/")).rstrip("/")
+    p = norm(path)
+    if folder:
+        f = norm(folder)
+        if p.lower().startswith(f.lower() + "/"):
+            return p[len(f) + 1:]
+    if not re.match(r"^([A-Za-z]:)?/", p):
+        return p
+    return "/".join(p.split("/")[-2:])
+
+
+def work_done(s: Session, commits: list, prs: list) -> dict:
+    """What the session did, from the agent's actions and from git: the material for the summary."""
+    edits: dict = {}
+    for t in s.turns:
+        for f in t["files"]:
+            path = mask(rel_path(f, s.folder))
+            edits[path] = edits.get(path, 0) + 1
+    areas: dict = {}
+    types: dict = {}
+    for path in edits:
+        folder = path.rsplit("/", 1)[0] if "/" in path else "(project root)"
+        areas[folder] = areas.get(folder, 0) + 1
+        ext = os.path.splitext(path)[1].lower() or "(none)"
+        types[ext] = types.get(ext, 0) + 1
+    commands: dict = {}
+    for t in s.turns:
+        failed = list(t["failed"])
+        for c in t["commands"]:
+            k = commands.setdefault(command_kind(c), {"runs": 0, "failed": 0})
+            k["runs"] += 1
+            if c in failed:
+                failed.remove(c)
+                k["failed"] += 1
+    days: dict = {}
+    for t in s.turns:
+        d = days.setdefault(t["start"].astimezone().strftime("%Y-%m-%d"), {"prompts": 0, "files": set(), "commits": 0})
+        d["prompts"] += 1
+        d["files"].update(t["files"])
+    for c in commits:
+        day = c["date"].astimezone().strftime("%Y-%m-%d")
+        days.setdefault(day, {"prompts": 0, "files": set(), "commits": 0})["commits"] += 1
+    top = lambda d, n: [{"name": k, "files": v} for k, v in sorted(d.items(), key=lambda x: (-x[1], x[0]))[:n]]
+    return {
+        "prompts": len(s.turns),
+        "first_prompt": s.start.astimezone().strftime("%Y-%m-%d %H:%M"),
+        "last_activity": s.end.astimezone().strftime("%Y-%m-%d %H:%M"),
+        "active_days": len(days),
+        "timeline": [{"date": k, "prompts": v["prompts"], "files_changed": len(v["files"]), "commits": v["commits"]}
+                     for k, v in sorted(days.items())],
+        "files_changed": [{"path": k, "edits": v} for k, v in sorted(edits.items(), key=lambda x: (-x[1], x[0]))[:60]],
+        "files_changed_total": len(edits),
+        "areas": top(areas, 12),
+        "file_types": top(types, 10),
+        "commands": dict(sorted(commands.items(), key=lambda x: -x[1]["runs"])),
+        "commits_total": {"commits": len(commits), "files": len({f for c in commits for f in c["files"]}),
+                          "insertions": sum(c["insertions"] for c in commits),
+                          "deletions": sum(c["deletions"] for c in commits)},
+        "commits": [{"title": c["title"], "body": truncate(c["body"], 500), "branch": c["branch"],
+                     "files": len(c["files"]), "insertions": c["insertions"], "deletions": c["deletions"]}
+                    for c in commits[:40]],
+        "pull_requests": [{"ref": review_ref(p), "title": p["title"], "state": p["state"],
+                           "description": truncate(p["body"], 600)} for p in prs],
+    }
+
+
 def cmd_extract(args, _config):
     s = find(load_sessions(), args.id)
     repos = Repos()
@@ -671,20 +889,23 @@ def cmd_extract(args, _config):
     content = {
         "id": s.id, "source": s.source, "project": s.project, "branches": sorted(s.branches),
         "start": s.start.astimezone().strftime("%Y-%m-%d %H:%M"),
+        "work_done": work_done(s, commits, repos.pull_requests(s, commits)),
         "prompts_omitted_in_middle": omitted,
         "turns": [{
+            "date": t["start"].astimezone().strftime("%Y-%m-%d %H:%M"),
             "prompt": truncate(mask(t["prompt"]), 1200),
-            "files_changed": sorted({re.split(r"[\\/]", f)[-1] for f in t["files"]})[:30],
+            "files_changed": sorted({mask(rel_path(f, s.folder)) for f in t["files"]})[:30],
             "commands": [truncate(mask(c), 200) for c in t["commands"][:15]],
+            "failed_commands": len(t["failed"]),
         } for t in turns],
-        "commits": [c["title"] for c in commits],
-        "pull_requests": [f"#{p['number']} {p['title']} ({p['state']})" for p in repos.pull_requests(s, commits)],
         "existing_annotation": load_notes()["sessions"].get(s.id),
     }
+    if repos.no_pr:
+        content["work_done"]["pull_requests"] = "not available: gh (GitHub) or glab (GitLab) missing or not signed in"
     print(json.dumps(content, ensure_ascii=False, indent=2))
 
 
-def cmd_annotate(args, _config):
+def cmd_annotate(args, config):
     s = find(load_sessions(), args.id)
     note = as_dict(read_json(Path(args.file), None))
     errors = []
@@ -693,9 +914,18 @@ def cmd_annotate(args, _config):
     for key in ("title", "summary"):
         if not isinstance(note.get(key), str) or not note[key].strip():
             errors.append(f'"{key}" is required')
-    estimate = note.get("time_without_copilot_min")
-    if estimate is not None and number(estimate) is None:
-        errors.append('"time_without_copilot_min" must be a number of minutes or null')
+    given = None
+    if note.get("time_without_copilot") is not None and note.get("time_without_copilot_min") is not None:
+        errors.append('give "time_without_copilot" or "time_without_copilot_min", not both')
+    elif note.get("time_without_copilot") is not None:
+        given, error = parse_estimate(note["time_without_copilot"])
+        if error:
+            errors.append(f'"time_without_copilot" must be {error}, or null')
+    elif note.get("time_without_copilot_min") is not None:
+        if number(note["time_without_copilot_min"]) is None:
+            errors.append('"time_without_copilot_min" must be a number of minutes or null')
+        else:
+            given = (note["time_without_copilot_min"], "minutes")
     for key in ("context", "impact"):
         if note.get(key) is not None and not isinstance(note[key], str):
             errors.append(f'"{key}" must be text or null')
@@ -706,10 +936,13 @@ def cmd_annotate(args, _config):
     notes = load_notes()
     notes["sessions"][s.id] = {
         "status": note["status"], "title": mask(note["title"].strip()), "summary": mask(note["summary"].strip()),
-        **optional, "time_without_copilot_min": estimate,
+        **optional, "time_without_copilot": {"value": given[0], "unit": given[1]} if given else None,
         "annotated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
     write_json(data_dir() / "annotations.json", notes)
-    print(f"Session {s.id[:13]} saved.")
+    saved = notes["sessions"][s.id]
+    detail = (f" Time without Copilot: {estimate_text(saved)} = {duration(estimate_minutes(saved, config))}."
+              if given else "")
+    print(f"Session {s.id[:13]} saved.{detail}")
 
 
 def cmd_annotate_month(args, _config):
@@ -742,10 +975,10 @@ def analyse(sessions: list, notes: dict, config: dict, period, repos: Repos) -> 
              "gain": None, "gain_other_month": False}
         if note:
             # an abandoned session saved nothing: its human time is a loss
-            estimate = 0 if note["status"] == "abandoned" else note.get("time_without_copilot_min")
-            if estimate is not None:
+            without = 0 if note["status"] == "abandoned" else estimate_minutes(note, config)
+            if without is not None:
                 if max(t["start"] for t in s.turns) < period[1]:
-                    f["gain"] = estimate - minutes(human)    # whole session, counted once
+                    f["gain"] = without - minutes(human)     # whole session, counted once
                 else:
                     f["gain_other_month"] = True
         cards.append(f)
@@ -883,8 +1116,8 @@ def evidence(f) -> list:
     o = ["<ul>"]
     for p in f["prs"]:
         url = p["url"] if str(p.get("url", "")).startswith("https://") else "#"
-        state = {"MERGED": "merged", "OPEN": "open", "CLOSED": "closed"}.get(p["state"], p["state"])
-        o.append(f'<li>PR <a href="{e(url)}">#{e(p["number"])}</a> {e(p["title"])} ({e(state)})</li>')
+        kind, ref = review_ref(p).split(" ", 1)
+        o.append(f'<li>{kind} <a href="{e(url)}">{e(ref)}</a> {e(p["title"])} ({e(p["state"])})</li>')
     for c in f["commits"][:8]:
         o.append(f'<li><code>{e(c["hash"][:7])}</code> {e(c["title"])}</li>')
     if len(f["commits"]) > 8:
@@ -896,7 +1129,8 @@ def estimated_return(gain, credits, config, scope) -> list:
     o = ["<h2>Estimated return</h2>",
          f"<p>Based on the estimates given, Copilot saved a net <strong>{e(duration(gain))}</strong>: "
          "the time the work would have taken without Copilot, minus the human time actually spent. "
-         "Abandoned sessions are deducted.</p>"]
+         "Abandoned sessions are deducted. Estimates given in days or weeks count "
+         f"{e(qty(config['hours_per_day']))} working hours per day and {e(qty(config['days_per_week']))} days per week.</p>"]
     rate, fx = config["hourly_rate_eur"], config["eur_per_usd"]
     if rate and fx and credits is not None:
         value, cost = gain / 60 * rate, credits * USD_PER_CREDIT * fx
@@ -918,7 +1152,8 @@ def method(config, no_pr, unknown_ends) -> list:
          "<li><strong>Commits</strong>: the user's own, made in the project during a session or within the next 30 min. "
          "They accompany the session, without proving that Copilot wrote them.</li>"]
     if no_pr:
-        o.append("<li><strong>PRs</strong>: some could not be read (“–”) because the gh command is missing or not signed in.</li>")
+        o.append("<li><strong>Pull and merge requests</strong>: some could not be read (“–”) because the gh (GitHub) "
+                 "or glab (GitLab) command is missing or not signed in.</li>")
     if unknown_ends:
         o.append(f"<li>{plural(unknown_ends, 'response')} without an end time in VS Code: human time may be overstated there.</li>")
     return o + ["</ul>"]
@@ -957,7 +1192,7 @@ def render(r, label, summary, config, period, no_pr) -> str:
         o.append("</ul>")
 
     o.append('<h2>By project</h2><div class="scroll"><table><thead><tr><th scope="col">Project</th><th scope="col">Sessions</th>'
-             '<th scope="col">Human time</th><th scope="col">Commits</th><th scope="col">PRs</th><th scope="col">Cost</th></tr></thead><tbody>')
+             '<th scope="col">Human time</th><th scope="col">Commits</th><th scope="col">PRs / MRs</th><th scope="col">Cost</th></tr></thead><tbody>')
     top = max((p["credits"] or 0 for _, p in r["projects"]), default=0)
     for project, p in r["projects"]:
         width = round(90 * (p["credits"] or 0) / top) if top else 0
@@ -987,6 +1222,8 @@ def render(r, label, summary, config, period, no_pr) -> str:
                  f'<span>Cost: <b>{e(cost)}</b></span><span>{plural(f["prompts"], "prompt")}</span>')
         if f["gain"] is not None:
             o.append(f'<span>Estimated time saved: <b>{signed(f["gain"])}</b></span>')
+        if n and n["status"] != "abandoned" and estimate(n):
+            o.append(f'<span>Without Copilot (estimate): <b>{e(estimate_text(n))}</b></span>')
         o.append("</div>")
         if f["gain_other_month"]:
             o.append('<p class="note">Session continued the following month: its time saved is counted there.</p>')
@@ -1017,6 +1254,8 @@ def render_session(f, config, no_pr) -> str:
         gain, gain_note = "not estimated", "no estimate given"
     else:
         gain, gain_note = signed(f["gain"]), "assumption given by the user"
+        if n["status"] != "abandoned" and estimate(n):
+            gain_note += f": {estimate_text(n)} of work without Copilot"
     files = len({x for t in s.turns for x in t["files"]})
     commands = sum(len(t["commands"]) for t in s.turns)
     t = {"no_credits": int(f["credits"] is None), "partial_credits": int(f["credits"] is not None and not s.credits_complete),
@@ -1034,7 +1273,13 @@ def render_session(f, config, no_pr) -> str:
     if n and n.get("impact"):
         o += ["<h2>Value delivered</h2>", f'<p class="text">{e(n["impact"])}</p>']
     if f["commits"] or f["prs"]:
-        o += ["<h2>Evidence</h2>"] + evidence(f)
+        o += ["<h2>Evidence</h2>"]
+        if f["commits"]:
+            changed = len({x for c in f["commits"] for x in c["files"]})
+            plus, minus = sum(c["insertions"] for c in f["commits"]), sum(c["deletions"] for c in f["commits"])
+            o.append(f'<p>{plural(len(f["commits"]), "commit")}: {plural(changed, "file")} changed, '
+                     f'{num(plus)} lines added and {num(minus)} removed.</p>')
+        o += evidence(f)
     if f["gain"] is not None:
         o += estimated_return(f["gain"], f["credits"], config, "for this session")
     o += method(config, no_pr, s.unknown_ends)

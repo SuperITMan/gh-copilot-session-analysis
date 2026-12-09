@@ -1,6 +1,6 @@
 ---
 name: copilot-session-report
-description: Analyses the user's GitHub Copilot sessions (CLI and VS Code) to measure active human time, cost in AI credits and what was delivered, then creates an HTML report for senior management, for a month or for one significant work session. Use it to describe a session, showcase the value of a specific session, review Copilot usage or prepare the monthly report.
+description: Analyses the user's GitHub Copilot sessions (CLI and VS Code) to measure active human time, cost in AI credits and what was delivered (commits, GitHub pull requests or GitLab merge requests), then creates an HTML report for senior management, for a month or for one significant work session. Use it to describe a session, showcase the value of a specific session, review Copilot usage or prepare the monthly report.
 ---
 
 # Copilot usage report
@@ -19,12 +19,12 @@ The script `scripts/copilot_report.py`, in this skill's folder, computes every f
 
 1. List the sessions: `python <skill>/scripts/copilot_report.py list --month YYYY-MM` (without `--month`: current month). Handle those marked `TO DESCRIBE`, or the one the user names. For one significant session, follow "Report on one specific session" below.
 2. For each one: `python <skill>/scripts/copilot_report.py extract ID`.
-3. Write:
+3. Analyse the session in depth (see "Analyse what was done" below), then write:
    - `title`: the outcome, in 12 words at most. "CSV export of invoices added", not "Work on the billing module".
    - `summary`: 2 to 4 sentences. The need, what was done, where it stands. No file names, jargon, code, or names of people or clients. Only state what the prompts, actions or commits show. If the outcome is not visible, say so.
 4. Show the title and summary to the user, in batches of 5 at most, and ask for each session:
    - The status: done, partial or abandoned?
-   - How long would the same result have taken without Copilot? "I don't know" is a valid answer: use `null`. For a partial session, only the usable part counts. For an abandoned session, do not ask.
+   - The estimate without Copilot (see "Ask for the estimate" below). For an abandoned session, do not ask.
 5. Write a temporary UTF-8 JSON file, save it, then delete it:
 
 ```json
@@ -32,13 +32,36 @@ The script `scripts/copilot_report.py`, in this skill's folder, computes every f
   "title": "CSV export of invoices added",
   "summary": "The accounting team had to copy invoices by hand. A CSV export was added and tested.",
   "status": "done",
-  "time_without_copilot_min": 180
+  "time_without_copilot": "3 days"
 }
 ```
 
 `python <skill>/scripts/copilot_report.py annotate ID --file note.json`
 
-`status` values: `done`, `partial`, `abandoned`.
+`status` values: `done`, `partial`, `abandoned`. `time_without_copilot`: a number and a unit, `minutes`, `hours`, `days` or `weeks` (`"1.5 hours"`, `"3 days"`, `"2 weeks"`), or `null`. The script prints the value it converted: show it to the user.
+
+## Analyse what was done
+
+`extract` returns a `work_done` section, computed by the script, and the prompts turn by turn. Read all of it before writing; do not stop at the first prompts.
+
+- **Goal**: the first prompts, and any later prompt that changes direction. A session often drifts: describe what it ended up delivering, not only what it started with.
+- **Course**: `timeline` gives the prompts, files and commits per day. Several active days, or a late burst of fixes, are worth noting in plain words ("over three days", "after several correction rounds").
+- **Scope**: `files_changed`, `areas` (folders) and `file_types` show which parts of the product were touched: say it in business terms ("the invoicing screens and their tests"), never with file names.
+- **Checks**: `commands` groups what the agent ran (`tests`, `build`, `lint and format`, `version control`, `pull or merge requests`, `dependencies`, `run and deploy`, `exploration`, `other`), with the failed runs when Copilot recorded them. Tests run, and passing at the end, support "tested"; failures without a later success mean you cannot say it works.
+- **Delivery**: `commits` (title, message, size) and `pull_requests` (GitHub pull requests `PR #n` or GitLab merge requests `MR !n`, with state and description) are the strongest evidence. Merged means delivered; open means awaiting review. If `pull_requests` says "not available", do not conclude there was none.
+- **Ending**: the last prompts tell whether the work was finished, paused or dropped. If nothing shows it, say the outcome is not visible and ask.
+
+Only state what this data shows. Do not repeat the figures: the report shows them.
+
+## Ask for the estimate
+
+Ask: "How much working time would the same result have taken you without Copilot? Answer in hours, days or weeks." Then:
+
+- Let the user pick the unit. Do not suggest a value or a range, and do not convert it yourself: the script converts, at `hours_per_day` hours per day and `days_per_week` days per week (8 and 5 by default).
+- It is working time, not calendar time: "2 weeks" means two weeks of full-time work. If the answer sounds like a delay ("it would have shipped next month"), ask how much of that time would have been spent on the work itself.
+- A range ("2 to 3 days") is not accepted: ask for the single value the user finds most likely.
+- For a partial session, only the usable part counts.
+- "I don't know" is a valid answer: use `null`.
 
 ## Report on one specific session
 
@@ -46,8 +69,8 @@ Use this for a large work session the user knows brought significant value. The 
 
 1. Find the session. If the user gives an ID, use it. Otherwise run `python <skill>/scripts/copilot_report.py list --all --sort human`, narrowed with `--project NAME` or `--search WORD` (a word from the prompts) if the user mentions a project, a topic or a date. Show the best candidates (date, project, prompts, human time) and let the user confirm which one.
 2. Run `python <skill>/scripts/copilot_report.py extract ID --all-turns`, so the middle of a long session is not left out.
-3. Draft `title` and `summary` as described above.
-4. Ask the user only what the extract cannot show, at most 4 questions at a time. Always ask for the status and the time without Copilot. Then, as needed:
+3. Analyse it as described in "Analyse what was done", then draft `title` and `summary`.
+4. Ask the user only what the extract cannot show, at most 4 questions at a time. Always ask for the status and the estimate without Copilot, in hours, days or weeks. Then, as needed:
    - `context`: what was the need, and why did it matter (deadline, blocked team, customer request, risk)?
    - `impact`: what did the result change, and for whom? Anything measured or observed since (time saved each month, incident avoided, release shipped)?
    - The outcome, if the extract does not show how the session ended.
@@ -62,7 +85,7 @@ Use this for a large work session the user knows brought significant value. The 
   "context": "...",
   "impact": "...",
   "status": "done",
-  "time_without_copilot_min": 480
+  "time_without_copilot": "1 week"
 }
 ```
 
@@ -86,6 +109,9 @@ Use this for a large work session the user knows brought significant value. The 
 |---|---|
 | `name` | Name shown at the top of the report |
 | `pause_cap_min` | Maximum time counted between a response and the next prompt (10) |
+| `hours_per_day` and `days_per_week` | Converts estimates given in days or weeks (8 and 5) |
 | `hourly_rate_eur` and `eur_per_usd` | Optional, set both to value the estimated time saved in euros |
 
-Changing the cap during the year makes months non-comparable: warn the user.
+Changing the cap, `hours_per_day` or `days_per_week` during the year makes months non-comparable: warn the user.
+
+Pull requests are read with `gh` for GitHub remotes, merge requests with `glab` for GitLab remotes (a host name containing "gitlab"). For any other host, `gh` is tried first, then `glab`. The tool must be installed and signed in.

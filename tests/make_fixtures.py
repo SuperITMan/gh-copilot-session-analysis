@@ -15,8 +15,11 @@ def git(*a, d=None):
     if d: env.update(GIT_COMMITTER_DATE=d.isoformat(), GIT_AUTHOR_DATE=d.isoformat())
     subprocess.run(["git", *a], cwd=G, check=True, env=env, capture_output=True)
 git("init", "-b", "main"); git("config", "user.email", "me@ex.be"); git("config", "user.name", "Me"); git("config","commit.gpgsign","false")
+git("remote", "add", "origin", "git@gitlab.example.com:acme/billing.git")
 git("checkout", "-b", "feature/export")
-git("commit", "--allow-empty", "-m", "Add CSV export", d=z(10, 9, 40))
+(G/"Export.cs").write_text("class Export\n{\n}\n")
+git("add", "Export.cs")
+git("commit", "-m", "Add CSV export", "-m", "Invoices can be exported. password=hunter2", d=z(10, 9, 40))
 git("commit", "--allow-empty", "-m", "Outside session", d=z(12, 9, 0))
 
 def cli(sid, evs, raw=""):
@@ -36,6 +39,10 @@ cli("aaaa-cli", [
  (z(10,9,12), "assistant.message", {"content": "ok", "model": "claude-sonnet-5"}),
  (z(10,9,12), "session.usage_record", rec(1, 50)),
  (z(10,10,12), "user.message", {"content": "Add the tests"}),
+ (z(10,10,14), "tool.execution_start", {"toolCallId": "t2", "toolName": "bash", "arguments": {"command": "cd C:\\src && dotnet test"}}),
+ (z(10,10,15), "tool.execution_complete", {"toolCallId": "t2", "success": False}),
+ (z(10,10,16), "tool.execution_start", {"toolCallId": "t3", "toolName": "bash", "arguments": {"command": "dotnet test"}}),
+ (z(10,10,16), "tool.execution_complete", {"toolCallId": "t3", "success": True}),
  (z(10,10,17), "assistant.message", {"content": "ok"}),
  (z(10,10,17), "session.usage_record", rec(2, 30)),
  (z(10,10,17), "session.usage_record", rec(2, 30)),
