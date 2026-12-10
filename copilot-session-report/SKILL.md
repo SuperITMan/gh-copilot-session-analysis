@@ -76,7 +76,8 @@ Use `deep-dive` for every session you describe or report on. It gives what the u
    - A test or build is "ok" only if a run recorded as ok comes after the last edit. A failure followed by a success means a fix after retries. "status not recorded" means you cannot say.
    - Prompts such as "it doesn't work", "still failing", "no, I meant…" mark correction rounds: count them, they show the difficulty.
    - Unchecked items in the last plan or todo list, edited files still uncommitted, or an open PR/MR are unfinished work.
-   - A merged PR/MR or commits on the main branch mean delivered. If `pull_requests` says "not available", do not conclude there was none.
+   - A merged PR/MR or commits on the main branch mean delivered. Each PR/MR says why it is linked to the session (`linked_because`: same branch, contains a commit of the session, or opened during the session).
+   - If `pull_requests` says "not available", or is empty while the user or the prompts mention a merge or pull request, run `python <skill>/scripts/copilot_report.py check-reviews ID`. It shows, for each repository of the session, the remote, the tool used (gh or glab) and its error. Usual fixes, to tell the user: `glab auth login --hostname HOST` (or `gh auth login`); for a self-hosted GitLab whose name does not contain "gitlab", add the host to `gitlab_hosts` in config.json. Do not conclude there was no PR/MR while it fails.
 4. **Synthesis**, from the notes: the final goal (sessions drift: say what it ended up delivering), the main steps, what was delivered in business terms, how it was checked, the difficulties, and where it stands. This feeds the reminder, the `title` and the `summary`.
 
 Say only what this data shows. Do not repeat the figures: the report shows them. `extract` gives a shorter view of the same session (prompts, files, commands, last reply per prompt): use it only to glance at a session, for example while finding one.
@@ -121,14 +122,34 @@ Use this for a large work session the user knows brought significant value. The 
    - The outcome, if the analysis does not show how the session ended.
    - What made the work hard, if it helps a non-technical reader see the value.
    Do not ask about something the analysis already answers. Do not suggest answers or fill gaps with assumptions: if the user does not know, leave the field out.
-4. Write `context` and `impact` in 1 to 3 sentences each, from the user's answers only, with the same rules as `summary`. Show the full description to the user for approval, then save it with `annotate`, adding the two fields:
+4. Write the full description. The report can take 2 to 3 A4 pages when the session deserves it: be complete, never padded. Same rules as `summary` (non-technical reader, no file names or code, only what the analysis or the user's answers show). Leave out a field rather than fill it with generalities.
+
+   | Field | Content | Source |
+   |---|---|---|
+   | `summary` | 3 to 5 sentences: the need, what was done, where it stands | analysis |
+   | `context` | 2 to 5 sentences: the need, why it mattered | user's answers only |
+   | `steps` | 3 to 10 main steps, one sentence each, in order (the phases help) | analysis |
+   | `deliverables` | 1 to 8 concrete results, one sentence each | analysis |
+   | `verification` | 1 to 3 sentences: tests, builds, reviews, and their result | analysis |
+   | `challenges` | 1 to 3 sentences: what made it hard (correction rounds, failures, unclear needs) | analysis, user |
+   | `impact` | 2 to 5 sentences: what it changed, for whom, anything measured since | user's answers only |
+   | `outcome` | 1 to 2 sentences: merged, in use, awaiting review, paused | analysis, user |
+   | `next_steps` | what is still open: unchecked plan items, open MR, uncommitted work | analysis, user |
+
+   Show the full description to the user for approval, then save it with `annotate`:
 
 ```json
 {
   "title": "Invoice export rebuilt for the new accounting system",
   "summary": "...",
   "context": "...",
+  "steps": ["...", "..."],
+  "deliverables": ["..."],
+  "verification": "...",
+  "challenges": "...",
   "impact": "...",
+  "outcome": "...",
+  "next_steps": ["..."],
   "status": "done",
   "time_without_copilot": "1 week"
 }
@@ -136,7 +157,7 @@ Use this for a large work session the user knows brought significant value. The 
 
 5. Run `python <skill>/scripts/copilot_report.py report --session ID`, give the report's path and repeat the warnings printed by the script.
 
-`context` and `impact` are optional for every session. When present, `impact` also appears in the monthly report.
+All fields but `title`, `summary` and `status` are optional, for every session. In the monthly report, `impact` and up to 5 `deliverables` appear on the session's card. The single-session report adds a timeline of the phases and the evidence (commits, PRs/MRs and why they are linked), computed by the script.
 
 ## Create the monthly report
 
@@ -155,9 +176,10 @@ Use this for a large work session the user knows brought significant value. The 
 | `name` | Name shown at the top of the report |
 | `pause_cap_min` | Maximum time counted between a response and the next prompt (10) |
 | `hours_per_day` and `days_per_week` | Converts estimates given in days or weeks (8 and 5) |
+| `gitlab_hosts` | Self-hosted GitLab servers whose name does not contain "gitlab", e.g. `["git.acme.be"]` |
 | `estimate_check_ratio` | An estimate above this many times the human time (and at least 4 h) is confirmed with the user (20) |
 | `hourly_rate_eur` and `eur_per_usd` | Optional, set both to value the estimated time saved in euros |
 
 Changing the cap, `hours_per_day` or `days_per_week` during the year makes months non-comparable: warn the user.
 
-Pull requests are read with `gh` for GitHub remotes, merge requests with `glab` for GitLab remotes (a host name containing "gitlab"). For any other host, `gh` is tried first, then `glab`. The tool must be installed and signed in.
+Pull requests are read with `gh` for GitHub remotes, merge requests with `glab` for GitLab remotes (a host name containing "gitlab", or listed in `gitlab_hosts`). For any other host, `gh` is tried first, then `glab`. The tool must be installed and signed in to that host. All repositories touched by a session are checked (a VS Code workspace can hold several). A PR/MR is linked to a session when it uses one of its branches, contains one of its commits, or was opened during it. `check-reviews ID` (or `--month YYYY-MM`) explains what was found and why not.

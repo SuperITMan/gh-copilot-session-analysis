@@ -9,6 +9,7 @@ Python 3.9+, no dependencies. Copilot's logs are read, never modified. Pull requ
   python copilot_report.py extract        ID [--all-turns]
   python copilot_report.py deep-dive      ID [--phase N]
   python copilot_report.py doctor
+  python copilot_report.py check-reviews  [ID | --month YYYY-MM]
   python copilot_report.py annotate       ID --file note.json
   python copilot_report.py annotate-month YYYY-MM --file note.json
   python copilot_report.py report         [--month YYYY-MM | --session ID] [--output file.html]
@@ -40,7 +41,8 @@ DEFAULT_CONFIG = {
     "eur_per_usd": None,        # optional: required with hourly_rate_eur
     "hours_per_day": 8,         # converts estimates given in days or weeks
     "days_per_week": 5,
-    "estimate_check_ratio": 20,  # an estimate above this many times the human time is checked with the user
+    "estimate_check_ratio": 20,
+    "gitlab_hosts": [],         # self-hosted GitLab servers whose name does not contain "gitlab", e.g. "git.acme.be"  # an estimate above this many times the human time is checked with the user
 }
 ESTIMATE_CHECK_MIN = 240        # below 4 h, an estimate cannot swing a month: not checked however high the ratio
 # Estimates of the time without Copilot: the user answers in hours, days or weeks, the script converts.
@@ -86,6 +88,8 @@ def load_config() -> dict:
             continue
         if number(v) is None or v <= 0:
             sys.exit(f'config.json: "{key}" must be a positive number.')
+    if not (isinstance(config["gitlab_hosts"], list) and all(isinstance(h, str) for h in config["gitlab_hosts"])):
+        sys.exit('config.json: "gitlab_hosts" must be a list of host names, for example ["git.acme.be"].')
     if config["hours_per_day"] > 24 or config["days_per_week"] > 7:
         sys.exit('config.json: "hours_per_day" must be 24 at most and "days_per_week" 7 at most.')
     return config
@@ -748,28 +752,46 @@ def load_sessions() -> list:
 
 # --------------------------------------------------------------------------- git and pull requests
 
+RUN_ERRORS: dict = {}                   # (program, folder) -> why the last call failed, for check-reviews
+
+
 def run(cmd: list, folder: str):
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1", "GIT_OPTIONAL_LOCKS": "0"}
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1", "GIT_OPTIONAL_LOCKS": "0",
+           "NO_PROMPT": "1", "GLAB_NO_PROMPT": "1"}
     try:
-        r = subprocess.run(cmd, cwd=folder, capture_output=True, timeout=30, env=env)
-    except (OSError, subprocess.TimeoutExpired):
+        r = subprocess.run(cmd, cwd=folder, capture_output=True, timeout=60, env=env)
+    except OSError:
+        RUN_ERRORS[(cmd[0], folder)] = f"{cmd[0]} is not installed or not in PATH"
         return None
-    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+    except subprocess.TimeoutExpired:
+        RUN_ERRORS[(cmd[0], folder)] = f"{cmd[0]} did not answer within 60 s"
+        return None
+    if r.returncode != 0:
+        err = r.stderr.decode("utf-8", "replace").strip().splitlines()
+        RUN_ERRORS[(cmd[0], folder)] = truncate(err[0] if err else f"exit code {r.returncode}", 300)
+        return None
+    return r.stdout.decode("utf-8", "replace")
 
 
-def forge_of(url: str):
-    """Hosting service of a git remote: "github", "gitlab", or None when the host name does not say."""
+def remote_host(url: str) -> str:
     m = re.match(r"^(?:[\w+.-]+://)?(?:[^@/]+@)?([^/:]+)", url.strip())
-    host = m.group(1).lower() if m else ""
-    return "github" if "github" in host else "gitlab" if "gitlab" in host else None
+    return m.group(1).lower() if m else ""
+
+
+def forge_of(url: str, gitlab_hosts=()):
+    """Hosting service of a git remote: "github", "gitlab", or None when the host name does not say."""
+    host = remote_host(url)
+    if host in {h.lower() for h in gitlab_hosts} or "gitlab" in host:
+        return "gitlab"
+    return "github" if "github" in host else None
 
 
 # Pull requests (GitHub, gh) and merge requests (GitLab, glab) are read the same way, then normalised.
 REVIEW_COMMANDS = {
     "github": ["gh", "pr", "list", "--author", "@me", "--state", "all", "--limit", "200", "--json",
-               "number,title,url,state,headRefName,createdAt,closedAt,mergedAt,body"],
-    "gitlab": ["glab", "api", "projects/:id/merge_requests", "-X", "GET", "-f", "scope=created_by_me",
-               "-f", "state=all", "-f", "per_page=100", "-f", "order_by=updated_at"],
+               "number,title,url,state,headRefName,headRefOid,mergeCommit,createdAt,closedAt,mergedAt,body"],
+    # query string in the endpoint: understood by every glab version, unlike -f on a GET
+    "gitlab": ["glab", "api", "projects/:id/merge_requests?scope=created_by_me&state=all&per_page=100&order_by=created_at"],
 }
 
 
@@ -779,14 +801,18 @@ def normalise_reviews(forge: str, items) -> list:
         if not isinstance(r, dict):
             continue
         if forge == "github":
+            shas = [r.get("headRefOid"), as_dict(r.get("mergeCommit")).get("oid")]
             res.append({"kind": "PR", "number": r.get("number"), "title": r.get("title"), "url": r.get("url"),
                         "state": str(r.get("state") or "").lower(), "branch": r.get("headRefName"),
-                        "closed": r.get("closedAt") or r.get("mergedAt"), "body": r.get("body")})
+                        "created": r.get("createdAt"), "closed": r.get("closedAt") or r.get("mergedAt"),
+                        "body": r.get("body"), "shas": [x for x in shas if isinstance(x, str) and x]})
         else:
+            shas = [r.get("sha"), r.get("merge_commit_sha"), r.get("squash_commit_sha")]
             res.append({"kind": "MR", "number": r.get("iid"), "title": r.get("title"), "url": r.get("web_url"),
                         "state": {"opened": "open", "locked": "open"}.get(r.get("state"), str(r.get("state") or "")),
-                        "branch": r.get("source_branch"), "closed": r.get("closed_at") or r.get("merged_at"),
-                        "body": r.get("description")})
+                        "branch": r.get("source_branch"), "created": r.get("created_at"),
+                        "closed": r.get("closed_at") or r.get("merged_at"), "body": r.get("description"),
+                        "shas": [x for x in shas if isinstance(x, str) and x]})
     return res
 
 
@@ -794,41 +820,77 @@ def review_ref(r) -> str:
     return f"{r['kind']} {'#' if r['kind'] == 'PR' else '!'}{r['number']}"
 
 
+BRANCH_IN_COMMAND = re.compile(
+    r"\bgit\s+(?:checkout\s+-[bB]|switch\s+-[cC]|branch|push\s+(?:-u|--set-upstream)\s+\S+)\s+([\w./-]+)"
+    r"|\bglab\s+mr\s+create\b.*?(?:--source-branch|-s)[\s=]+([\w./-]+)"
+    r"|\bgh\s+pr\s+create\b.*?(?:--head|-H)[\s=]+([\w./-]+)")
+
+
+def command_branches(s: Session) -> set:
+    """Branches the session created or pushed, seen in its commands."""
+    res = set()
+    for t in s.turns:
+        for c in t["commands"]:
+            for m in BRANCH_IN_COMMAND.finditer(c):
+                name = next(x for x in m.groups() if x)
+                if not name.startswith("-"):
+                    res.add(name)
+    return res
+
+
 class Repos:
-    def __init__(self):
+    def __init__(self, gitlab_hosts=()):
         self.roots, self.prs, self.no_pr, self.forges = {}, {}, set(), {}
+        self.gitlab_hosts, self.log = tuple(gitlab_hosts), {}
 
     def root(self, folder):
         if folder not in self.roots:
             r = run(["git", "rev-parse", "--show-toplevel"], folder) if folder and os.path.isdir(folder) else None
-            self.roots[folder] = r.strip() if r else None
+            self.roots[folder] = os.path.normpath(r.strip()) if r else None
         return self.roots[folder]
 
-    def commits(self, s: Session) -> list:
-        """The user's commits during the session, with their message body and size."""
-        root = self.root(s.folder)
-        if not root:
-            return []
-        author = (run(["git", "config", "user.email"], root) or "").strip()
-        if not author:
-            return []
-        raw = run(["git", "log", "--branches", "--source", "--no-merges", "--fixed-strings", f"--author=<{author}>",
-                   f"--since={s.start.isoformat()}", f"--until={(s.end + COMMIT_MARGIN).isoformat()}",
-                   "--numstat", "--format=%x1e%H%x1f%cI%x1f%S%x1f%s%x1f%b%x1d"], root) or ""
-        res = []
-        for record in raw.split("\x1e")[1:]:
-            head, _, stats = record.partition("\x1d")
-            fields = head.split("\x1f", 4)
-            when = iso_date(fields[1]) if len(fields) == 5 else None
-            if not (when and any(t["start"] <= when <= t["end"] + COMMIT_MARGIN for t in s.turns)):
-                continue
-            changes = [re.match(r"^(\d+|-)\t(\d+|-)\t(.+)$", x) for x in stats.splitlines()]
-            changes = [m for m in changes if m]
-            res.append({"hash": fields[0], "date": when, "title": mask(fields[3]), "body": mask(fields[4].strip()),
-                        "branch": fields[2].replace("refs/heads/", ""), "files": [m.group(3) for m in changes],
-                        "insertions": sum(int(m.group(1)) for m in changes if m.group(1) != "-"),
-                        "deletions": sum(int(m.group(2)) for m in changes if m.group(2) != "-")})
+    def session_roots(self, s: Session) -> list:
+        """Repositories of a session: its folder's, and those of the files it edited (a workspace can hold several)."""
+        res = [self.root(s.folder)] if self.root(s.folder) else []
+        folders = []
+        for t in s.turns:
+            for f in t["files"]:
+                f = re.sub(r"^/([A-Za-z]:)", r"\1", f)
+                if not (os.path.isabs(f) or s.folder):
+                    continue            # relative path without a folder: it would resolve against the cwd
+                d = os.path.dirname(f if os.path.isabs(f) else os.path.join(s.folder, f))
+                if d and d not in folders:
+                    folders.append(d)
+        for d in folders[:30]:
+            r = self.root(d) if os.path.isdir(d) else None
+            if r and r not in res:
+                res.append(r)
         return res
+
+    def commits(self, s: Session) -> list:
+        """The user's commits during the session, in all its repositories, with their message body and size."""
+        res = []
+        for root in self.session_roots(s):
+            author = (run(["git", "config", "user.email"], root) or "").strip()
+            if not author:
+                continue
+            raw = run(["git", "log", "--branches", "--source", "--no-merges", "--fixed-strings", f"--author=<{author}>",
+                       f"--since={s.start.isoformat()}", f"--until={(s.end + COMMIT_MARGIN).isoformat()}",
+                       "--numstat", "--format=%x1e%H%x1f%cI%x1f%S%x1f%s%x1f%b%x1d"], root) or ""
+            for record in raw.split("\x1e")[1:]:
+                head, _, stats = record.partition("\x1d")
+                fields = head.split("\x1f", 4)
+                when = iso_date(fields[1]) if len(fields) == 5 else None
+                if not (when and any(t["start"] <= when <= t["end"] + COMMIT_MARGIN for t in s.turns)):
+                    continue
+                changes = [re.match(r"^(\d+|-)\t(\d+|-)\t(.+)$", x) for x in stats.splitlines()]
+                changes = [m for m in changes if m]
+                res.append({"hash": fields[0], "date": when, "title": mask(fields[3]), "body": mask(fields[4].strip()),
+                            "branch": fields[2].replace("refs/heads/", ""), "files": [m.group(3) for m in changes],
+                            "root": root,
+                            "insertions": sum(int(m.group(1)) for m in changes if m.group(1) != "-"),
+                            "deletions": sum(int(m.group(2)) for m in changes if m.group(2) != "-")})
+        return sorted(res, key=lambda c: c["date"])
 
     def functions(self, root, commit: str) -> dict:
         """Functions or sections touched by a commit, from the diff's hunk headers: {file: [names]}."""
@@ -847,27 +909,31 @@ class Repos:
                     res[current].append(name)
         return res
 
-    def uncommitted(self, folder) -> list:
-        root = self.root(folder)
-        raw = run(["git", "status", "--porcelain"], root) if root else None
-        return [x[3:].strip().strip('"') for x in (raw or "").splitlines() if len(x) > 3]
+    def uncommitted(self, s: Session) -> list:
+        res = []
+        for root in self.session_roots(s):
+            raw = run(["git", "status", "--porcelain"], root)
+            res += [x[3:].strip().strip('"') for x in (raw or "").splitlines() if len(x) > 3]
+        return res
 
     def forge(self, root):
         if root not in self.forges:
             remote = (run(["git", "remote"], root) or "").split()
             name = "origin" if "origin" in remote else (remote[0] if remote else None)
-            url = (run(["git", "remote", "get-url", name], root) or "") if name else ""
-            self.forges[root] = (forge_of(url), bool(url.strip()))
+            url = (run(["git", "remote", "get-url", name], root) or "").strip() if name else ""
+            self.forges[root] = (forge_of(url, self.gitlab_hosts), url)
         return self.forges[root]
 
     def reviews(self, root) -> list:
         """The user's pull requests (GitHub) or merge requests (GitLab) in this repository."""
         if root not in self.prs:
-            forge, has_remote = self.forge(root)
-            self.prs[root] = []
-            if not has_remote:
-                return []               # local repository: nothing to look up
+            forge, url = self.forge(root)
+            self.prs[root], self.log[root] = [], []
+            if not url:
+                self.log[root].append("no git remote: nothing to look up")
+                return []
             for name in [forge] if forge else ["github", "gitlab"]:
+                tool = REVIEW_COMMANDS[name][0]
                 raw = run(REVIEW_COMMANDS[name], root)
                 try:
                     items = json.loads(raw) if raw else None
@@ -875,21 +941,35 @@ class Repos:
                     items = None
                 if isinstance(items, list):
                     self.prs[root] = normalise_reviews(name, items)
+                    self.log[root].append(f"{tool}: ok, {len(items)} found")
                     break
+                self.log[root].append(f"{tool}: failed, " + (RUN_ERRORS.get((tool, root)) or "unexpected answer"))
             else:
                 self.no_pr.add(root)    # gh or glab missing, not signed in, or unknown host
         return self.prs[root]
 
     def pull_requests(self, s: Session, commits: list) -> list:
-        root = self.root(s.folder)
-        if not root:
-            return []
-        branches = ({c["branch"] for c in commits} | s.branches) - {"main", "master", "develop"}
-        res = []
-        for pr in self.reviews(root):
-            closed = iso_date(pr.get("closed"))
-            if pr.get("branch") in branches and (closed is None or closed >= s.start):
-                res.append({**pr, "title": mask(str(pr.get("title") or "")), "body": mask(str(pr.get("body") or ""))})
+        """The user's PRs/MRs that belong to the session: same branch, one of its commits, or opened during it."""
+        branches = ({c["branch"] for c in commits} | s.branches | command_branches(s)) - {"main", "master", "develop", ""}
+        hashes = {c["hash"] for c in commits}
+        lo, hi = s.start - timedelta(minutes=5), s.end + COMMIT_MARGIN
+        res, seen = [], set()
+        for root in self.session_roots(s):
+            for pr in self.reviews(root):
+                created, closed = iso_date(pr.get("created")), iso_date(pr.get("closed"))
+                if any(h in hashes for h in pr.get("shas") or []):
+                    why = "contains a commit of the session"
+                elif created and lo <= created <= hi:
+                    why = "opened during the session"
+                elif pr.get("branch") in branches and (closed is None or closed >= s.start):
+                    why = "same branch"
+                else:
+                    continue
+                if pr.get("url") in seen:
+                    continue
+                seen.add(pr.get("url"))
+                res.append({**pr, "title": mask(str(pr.get("title") or "")), "body": mask(str(pr.get("body") or "")),
+                            "match": why})
         return res
 
 
@@ -1060,8 +1140,9 @@ def work_done(s: Session, commits: list, prs: list) -> dict:
         "commits": [{"title": c["title"], "body": truncate(c["body"], 500), "branch": c["branch"],
                      "files": len(c["files"]), "insertions": c["insertions"], "deletions": c["deletions"]}
                     for c in commits[:40]],
-        "pull_requests": [{"ref": review_ref(p), "title": p["title"], "state": p["state"],
-                           "description": truncate(p["body"], 600)} for p in prs],
+        "pull_requests": [{"ref": review_ref(p), "title": p["title"], "state": p["state"], "linked_because": p["match"],
+                           "opened": (iso_date(p.get("created")) or s.start).astimezone().strftime("%Y-%m-%d"),
+                           "description": truncate(p["body"], 1500)} for p in prs],
     }
 
 
@@ -1132,7 +1213,7 @@ def find_sessions(sessions: list, words: list, period=None, project=None, repos=
 def cmd_find(args, config):
     period = find_period(args.period) if args.period else None
     notes = load_notes()["sessions"]
-    repos = Repos() if args.git else None
+    repos = Repos(config["gitlab_hosts"]) if args.git else None
     found = find_sessions(load_sessions(), args.words, period, args.project, repos)
     where = (f"between {period[0]:%Y-%m-%d} and {period[1] - timedelta(days=1):%Y-%m-%d}" if period else "in all months")
     if not found:
@@ -1269,12 +1350,12 @@ def deep_dive(s: Session, repos: Repos, phase=None) -> dict:
             } for i, t in zip(idx, turns)],
             "commits": [{"title": c["title"], "body": truncate(c["body"], 800), "date": c["date"].astimezone().strftime("%Y-%m-%d %H:%M"),
                          "insertions": c["insertions"], "deletions": c["deletions"],
-                         "changed": repos.functions(repos.root(s.folder), c["hash"])} for c in commits[:30]],
+                         "changed": repos.functions(c["root"], c["hash"])} for c in commits[:30]],
         }
     commits = repos.commits(s)
     prs = repos.pull_requests(s, commits)
     edited = {rel_path(f, s.folder) for t in s.turns for f in t["files"]}
-    pending = [mask(x) for x in repos.uncommitted(s.folder) if any(x.endswith(e) or e.endswith(x) for e in edited)]
+    pending = [mask(x) for x in repos.uncommitted(s) if any(x.endswith(e) or e.endswith(x) for e in edited)]
     verbs: dict = {}
     for t in s.turns:
         for a in t["actions"]:
@@ -1306,14 +1387,42 @@ def deep_dive(s: Session, repos: Repos, phase=None) -> dict:
     return res
 
 
-def cmd_deep_dive(args, _config):
-    s = find(load_sessions(), args.id)
-    print(json.dumps(deep_dive(s, Repos(), args.phase), ensure_ascii=False, indent=2))
+def cmd_check_reviews(args, config):
+    """Why pull or merge requests are, or are not, found for a session: repositories, remote, tool, error."""
+    sessions = load_sessions()
+    if args.id:
+        chosen = [find(sessions, args.id)]
+    else:
+        _, label, period = month_period(args.month)
+        chosen = [s for s in sessions if active(s, period)]
+    repos = Repos(config["gitlab_hosts"])
+    for s in chosen:
+        commits = repos.commits(s)
+        prs = repos.pull_requests(s, commits)
+        print(f"{s.id[:13]}  {s.start.astimezone():%Y-%m-%d}  {s.project}: {plural(len(commits), 'commit')}, "
+              f"{len(prs)} PR/MR linked" + (f" ({', '.join(review_ref(p) + ': ' + p['match'] for p in prs)})" if prs else ""))
+        roots = repos.session_roots(s)
+        if not roots:
+            print("   no git repository found for this session (folder: "
+                  + (s.folder or "unknown") + ")")
+        for root in roots:
+            forge, url = repos.forge(root)
+            print(f"   {root}: remote {remote_host(url) or 'none'}, "
+                  f"{ {'github': 'GitHub', 'gitlab': 'GitLab'}.get(forge, 'host not recognised: gh then glab') }")
+            for line in repos.log.get(root, []):
+                print(f"      {line}")
+    print("\nA self-hosted GitLab whose name does not contain \"gitlab\" goes in \"gitlab_hosts\" in config.json."
+          "\nglab must be signed in to that host: glab auth login --hostname HOST")
 
 
-def cmd_extract(args, _config):
+def cmd_deep_dive(args, config):
     s = find(load_sessions(), args.id)
-    repos = Repos()
+    print(json.dumps(deep_dive(s, Repos(config["gitlab_hosts"]), args.phase), ensure_ascii=False, indent=2))
+
+
+def cmd_extract(args, config):
+    s = find(load_sessions(), args.id)
+    repos = Repos(config["gitlab_hosts"])
     commits = repos.commits(s)
     turns = s.turns
     omitted = 0 if args.all_turns else max(0, len(turns) - 40)
@@ -1340,6 +1449,11 @@ def cmd_extract(args, _config):
     print(json.dumps(content, ensure_ascii=False, indent=2))
 
 
+# Optional parts of a description, used by the single-session report (2 to 3 pages at most)
+NOTE_TEXTS = ("context", "impact", "verification", "challenges", "outcome")
+NOTE_LISTS = ("steps", "deliverables", "next_steps")
+
+
 def cmd_annotate(args, config):
     s = find(load_sessions(), args.id)
     note = as_dict(read_json(Path(args.file), None))
@@ -1361,15 +1475,20 @@ def cmd_annotate(args, config):
             errors.append('"time_without_copilot_min" must be a number of minutes or null')
         else:
             given = (note["time_without_copilot_min"], "minutes")
-    for key in ("context", "impact"):
+    for key in NOTE_TEXTS:
         if note.get(key) is not None and not isinstance(note[key], str):
             errors.append(f'"{key}" must be text or null')
+    for key in NOTE_LISTS:
+        v = note.get(key)
+        if v is not None and not (isinstance(v, list) and all(isinstance(x, str) and x.strip() for x in v) and len(v) <= 15):
+            errors.append(f'"{key}" must be a list of 15 sentences at most, or null')
     if note.get("estimate_confirmed") not in (None, True, False):
         errors.append('"estimate_confirmed" must be true or false')
     if errors:
         sys.exit("Note rejected: " + "; ".join(errors) + ".")
     optional = {k: mask(note[k].strip()) if isinstance(note.get(k), str) and note[k].strip() else None
-                for k in ("context", "impact")}
+                for k in NOTE_TEXTS}
+    optional.update({k: [mask(x.strip()) for x in note[k]] if note.get(k) else None for k in NOTE_LISTS})
     notes = load_notes()
     notes["sessions"][s.id] = {
         "status": note["status"], "title": mask(note["title"].strip()), "summary": mask(note["summary"].strip()),
@@ -1571,7 +1690,7 @@ def cmd_report(args, config):
     if args.session:
         return report_session(args, config)
     key, label, period = month_period(args.month)
-    notes, repos = load_notes(), Repos()
+    notes, repos = load_notes(), Repos(config["gitlab_hosts"])
     r = analyse(load_sessions(), notes, config, period, repos)
     if not r["cards"]:
         sys.exit(f"No Copilot session found for {label}: report not created.")
@@ -1586,7 +1705,7 @@ def cmd_report(args, config):
 
 def report_session(args, config):
     s = find(load_sessions(), args.session)
-    repos = Repos()
+    repos = Repos(config["gitlab_hosts"])
     r = analyse([s], load_notes(), config, session_period(s), repos)
     output = Path(args.output) if args.output else data_dir() / "reports" / f"copilot-session-{s.id[:8]}.html"
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1615,7 +1734,7 @@ th:first-child,td:first-child{text-align:left;white-space:normal}th{font-size:14
 .warn{background:var(--warn);border-radius:8px;padding:12px 16px;margin:16px 0}
 .card{margin:0 0 14px;break-inside:avoid}.head{display:flex;justify-content:space-between;gap:16px;align-items:baseline}
 .status{border:1px solid var(--line);border-radius:20px;padding:2px 10px;font-size:14px;white-space:nowrap}
-.measures{display:flex;flex-wrap:wrap;gap:4px 24px;margin:10px 0;font-size:15px}ul{margin:6px 0 0;padding-left:20px}li{overflow-wrap:anywhere}
+.measures{display:flex;flex-wrap:wrap;gap:4px 24px;margin:10px 0;font-size:15px}ul,ol{margin:6px 0 0;padding-left:20px}li{overflow-wrap:anywhere}
 a{color:#1c5cab}.method li{margin-bottom:6px}
 @media print{:root{--bg:#fff}body{font-size:12px}main{padding:0;max-width:none}.appendix{break-before:page}.kpi{grid-template-columns:repeat(4,1fr)}
 .kpi b{font-size:20px}.kpi small,.note,th,.status{font-size:11px}.measures{font-size:12px}.intro{font-size:14px}h2{margin-top:22px}.b{print-color-adjust:exact;-webkit-print-color-adjust:exact}@page{margin:15mm}}
@@ -1657,18 +1776,19 @@ def cost_kpi(t) -> tuple:
     return "Copilot cost", usd(t["credits"]), note
 
 
-def evidence(f) -> list:
+def evidence(f, limit=8) -> list:
     if not (f["commits"] or f["prs"]):
         return []
     o = ["<ul>"]
     for p in f["prs"]:
         url = p["url"] if str(p.get("url", "")).startswith("https://") else "#"
         kind, ref = review_ref(p).split(" ", 1)
-        o.append(f'<li>{kind} <a href="{e(url)}">{e(ref)}</a> {e(p["title"])} ({e(p["state"])})</li>')
-    for c in f["commits"][:8]:
+        why = f", {p['match']}" if limit > 8 and p.get("match") else ""
+        o.append(f'<li>{kind} <a href="{e(url)}">{e(ref)}</a> {e(p["title"])} ({e(p["state"])}{e(why)})</li>')
+    for c in f["commits"][:limit]:
         o.append(f'<li><code>{e(c["hash"][:7])}</code> {e(c["title"])}</li>')
-    if len(f["commits"]) > 8:
-        o.append(f"<li>and {plural(len(f['commits']) - 8, 'more commit')}</li>")
+    if len(f["commits"]) > limit:
+        o.append(f"<li>and {plural(len(f['commits']) - limit, 'more commit')}</li>")
     return o + ["</ul>"]
 
 
@@ -1764,6 +1884,8 @@ def render(r, label, summary, config, period, no_pr) -> str:
             o.append(f'<p class="text">{e(n["summary"])}</p>')
             if n.get("impact"):
                 o.append(f'<p class="text"><strong>Value delivered:</strong> {e(n["impact"])}</p>')
+            if n.get("deliverables"):
+                o.append("<ul>" + "".join(f"<li>{e(x)}</li>" for x in n["deliverables"][:5]) + "</ul>")
         cost = usd(f["credits"]) + (" (incomplete)" if f["credits"] is not None and not s.credits_complete else "")
         o.append(f'<div class="measures"><span>Human time: <b>{duration(f["human"])}</b></span><span>Agent: <b>{duration(f["agent"])}</b></span>'
                  f'<span>Cost: <b>{e(cost)}</b></span><span>{plural(f["prompts"], "prompt")}</span>')
@@ -1813,12 +1935,30 @@ def render_session(f, config, no_pr) -> str:
                ("Work volume", plural(f["prompts"], "prompt"),
                 f"{plural(files, 'file')} changed, {plural(commands, 'command')} run")))
 
-    if n and n.get("context"):
-        o += ["<h2>Context</h2>", f'<p class="text">{e(n["context"])}</p>']
-    if n:
-        o += ["<h2>What was done</h2>", f'<p class="text">{e(n["summary"])}</p>']
-    if n and n.get("impact"):
-        o += ["<h2>Value delivered</h2>", f'<p class="text">{e(n["impact"])}</p>']
+    n = n or {}
+    text = lambda key, heading: ["<h2>" + heading + "</h2>", f'<p class="text">{e(n[key])}</p>'] if n.get(key) else []
+    items = lambda key, heading, tag="ul": ([f"<h2>{heading}</h2><{tag}>"] + [f"<li>{e(x)}</li>" for x in n[key]] + [f"</{tag}>"]
+                                           if n.get(key) else [])
+    o += text("context", "Context")
+    o += text("summary", "What was done")
+    o += items("steps", "Main steps", "ol")
+    o += items("deliverables", "What was delivered")
+    o += text("verification", "How it was checked")
+    o += text("challenges", "Difficulties")
+    o += text("impact", "Value delivered")
+    o += text("outcome", "Where it stands")
+    o += items("next_steps", "Still open")
+    parts = phases(s)
+    if len(parts) > 1:
+        o.append('<h2>Timeline</h2><div class="scroll"><table><thead><tr><th scope="col">Phase</th><th scope="col">When</th>'
+                 '<th scope="col">Prompts</th><th scope="col">Files changed</th><th scope="col">Commits</th></tr></thead><tbody>')
+        for i, idx in enumerate(parts, 1):
+            a, b = s.turns[idx[0]]["start"], max(s.turns[j]["end"] for j in idx)
+            when = f"{a.astimezone():%Y-%m-%d %H:%M}–{b.astimezone():%H:%M}"
+            n_commits = sum(a <= c["date"] <= b + COMMIT_MARGIN for c in f["commits"])
+            o.append(f"<tr><td>{i}</td><td>{e(when)}</td><td>{len(idx)}</td>"
+                     f"<td>{len({x for j in idx for x in s.turns[j]['files']})}</td><td>{n_commits}</td></tr>")
+        o.append("</tbody></table></div>")
     if f["commits"] or f["prs"]:
         o += ["<h2>Evidence</h2>"]
         if f["commits"]:
@@ -1826,7 +1966,7 @@ def render_session(f, config, no_pr) -> str:
             plus, minus = sum(c["insertions"] for c in f["commits"]), sum(c["deletions"] for c in f["commits"])
             o.append(f'<p>{plural(len(f["commits"]), "commit")}: {plural(changed, "file")} changed, '
                      f'{num(plus)} lines added and {num(minus)} removed.</p>')
-        o += evidence(f)
+        o += evidence(f, 20)
     if f["gain"] is not None:
         o += estimated_return(f["gain"], f["credits"], config, "for this session")
     o += method(config, no_pr, s.unknown_ends)
@@ -1859,6 +1999,10 @@ def main():
     c.add_argument("id")
     c.add_argument("--phase", type=int)
     c.set_defaults(f=cmd_deep_dive)
+    c = sp.add_parser("check-reviews", help="why pull or merge requests are, or are not, found")
+    c.add_argument("id", nargs="?")
+    c.add_argument("--month")
+    c.set_defaults(f=cmd_check_reviews)
     c = sp.add_parser("doctor", help="field names found in the logs and parsing coverage, without any content")
     c.set_defaults(f=cmd_doctor)
     c = sp.add_parser("extract", help="filtered extract of a session, to write its summary")

@@ -40,17 +40,30 @@ v("session report", all(x in h for x in ("Needed &lt;now&gt;", "Saves a day a mo
 # GitLab: merge requests read with glab, as GitHub pull requests are with gh
 v("forges", [c.forge_of(u) for u in ("git@gitlab.example.com:a/b.git", "https://github.com/a/b", "ssh://git@code.acme.be:22/a/b")],
   ["gitlab", "github", None])
+v("self-hosted GitLab", c.forge_of("https://code.acme.be/a/b.git", ["Code.acme.be"]), "gitlab")
+x = c.Session("x", "test"); x.add_turn(datetime(2026, 11, 1, tzinfo=timezone.utc), "")
+x.turns[0]["commands"] = ["git checkout -b feature/a && git push -u origin feature/a", "glab mr create -s fix/b --fill", "git branch -a"]
+v("branches from commands", sorted(c.command_branches(x)), ["feature/a", "fix/b"])
 real_run, calls = c.run, []
+head = real_run(["git", "rev-parse", "feature/export~1"], str(HERE/"data/billing")).strip()
+mr = lambda iid, branch, created, **k: {"iid": iid, "title": f"MR {iid}", "web_url": f"https://gitlab.example.com/acme/billing/-/merge_requests/{iid}",
+                                         "state": "opened", "source_branch": branch, "created_at": created, **k}
 def fake_run(cmd, folder):
     if cmd[0] in ("gh", "glab"):
         calls.append(cmd[0])
-        return json.dumps([{"iid": 7, "title": "CSV export", "web_url": "https://gitlab.example.com/acme/billing/-/merge_requests/7",
-                            "state": "merged", "source_branch": "feature/export", "merged_at": "2026-11-10T10:00:00.000Z",
-                            "description": "token=abc123"}]) if cmd[0] == "glab" else None
+        return json.dumps([
+            {**mr(7, "feature/export", "2026-11-09T09:45:00.000Z"), "title": "CSV export", "state": "merged",
+             "merged_at": "2026-11-10T10:00:00.000Z", "description": "token=abc123"},
+            mr(8, "hotfix/typo", "2026-11-10T10:20:00.000Z"),                 # opened during the session, other branch
+            mr(9, "renamed-later", "2026-11-20T08:00:00.000Z", squash_commit_sha=head),   # contains the session's commit
+            mr(10, "old-work", "2026-10-01T08:00:00.000Z")]) if cmd[0] == "glab" else None   # unrelated
     return real_run(cmd, folder)
 c.run = fake_run
 repos = c.Repos(); commits = repos.commits(a); prs = repos.pull_requests(a, commits)
-v("glab only", calls, ["glab"]); v("merge request", [(c.review_ref(p), p["state"]) for p in prs], [("MR !7", "merged")])
+v("glab only", calls, ["glab"])
+v("merge requests linked", [(c.review_ref(p), p["match"]) for p in prs],
+  [("MR !7", "same branch"), ("MR !8", "opened during the session"), ("MR !9", "contains a commit of the session")])
+prs = prs[:1]
 wd = c.work_done(a, commits, prs)
 v("commit size", (wd["commits_total"]["files"], wd["commits_total"]["insertions"]), (1, 3))
 v("commit body masked", wd["commits"][0]["body"], "Invoices can be exported. password=[SECRET]")
@@ -126,6 +139,15 @@ with contextlib.redirect_stdout(out):
 doc = out.getvalue()
 v("doctor without content", [x for x in ("hunter2", "CSV", "TaxRate", "Invoice", "Rename", "page.tsx", "XYZ123", "CartService") if x in doc], [])
 v("doctor coverage", json.loads(doc)["parsing_coverage"]["VS Code"]["prompts_with_agent_actions"], 2)
+# Detailed single-session report (2 to 3 pages)
+full = {"status": "partial", "title": "Invoice export", "summary": "Done in part.", "context": "Needed.", "impact": "Saves time.",
+        "steps": ["Explored", "Built the export"], "deliverables": ["CSV export"], "verification": "Tests run and passing.",
+        "challenges": "Two retries.", "outcome": "Awaiting review.", "next_steps": ["Merge the MR"],
+        "time_without_copilot": {"value": 2, "unit": "days"}}
+w = c.analyse([fs], {"sessions": {fs.id: full}, "months": {}}, cfg, c.session_period(fs), c.Repos())["cards"][0]
+h = c.render_session(w, cfg, False)
+v("detailed sections", [x for x in ("Main steps", "<ol><li>Explored", "What was delivered", "How it was checked", "Difficulties",
+                                     "Where it stands", "Still open", "Timeline") if x not in h], [])
 for raw in ("password=hunter2", 'api_key: "abc def"', "postgres://u:pw@h/db", "Bearer abcdefghijklmnop", "ghp_"+"a"*36,
             "Server=x;Password=Zz9!;", "the password is Sunny12", "le mot de passe est Soleil12"):
     m = c.mask(raw); v("mask "+m, any(x in m for x in ("hunter2","abc def",":pw@","abcdefghij","aaaa","Zz9","Sunny","Soleil")), False)
