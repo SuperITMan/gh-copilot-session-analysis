@@ -16,6 +16,7 @@ def v(name, a, b):
     good = a == b or (isinstance(a, float) and b is not None and abs(a-b) < 1e-6); ok &= good
     print("OK  " if good else "FAIL", name, a, "" if good else f"expected {b}")
 v("sessions", sorted(f), ["aaaa","bbbb","cccc","dddd","eeee"])
+v("all sessions", len(S), 6)
 for k, h, a, cr in (("aaaa",20,17,100),("bbbb",10,2,70),("cccc",11,5,15),("dddd",1,2,None),("eeee",0,4,10)):
     v(k+" human", float(f[k]["human"]), h); v(k+" agent", float(f[k]["agent"]), a); v(k+" credits", f[k]["credits"], cr)
 # A counts 10:02→10:12 and 10:17→10:22; B counts 10:10→10:20: union = 20 min instead of 25
@@ -96,6 +97,35 @@ ra = c.analyse([a], {"sessions": {a.id: {"status": "done", "title": "t", "summar
                                          "time_without_copilot": {"value": 2, "unit": "weeks"}}}, "months": {}},
                cfg, c.session_period(a), c.Repos())
 v("report lists estimate to confirm", ra["to_confirm"], ["aaaa-cli"])
+# Agent activity and deep dive
+a1 = a.turns[0]
+v("cli intents", a1["intents"], ["Adding CSV export"])
+v("cli replies", a1["replies"][-1], "Added the CSV export. The api_key=XYZ123 was not used.")
+v("cli actions", c.action_lines(a1, a.folder), ["intent: Adding CSV export", "read: src/Invoice.cs", "search: TaxRate",
+  "says: I will add an export class.", "todo updated (see plans)", "edit src/Export.cs (+3 −1)"])
+v("cli test status", [(x["verb"], x["ok"]) for x in a.turns[1]["actions"] if x["verb"] == "run"], [("run", False), ("run", True)])
+v("last checks", c.last_status(a), {"tests": "ok"})
+cs = next(s for s in S if s.id.startswith("cccc"))
+v("vscode reply in pieces", cs.turns[0]["replies"], ["The page is fixed."])
+v("vscode described action", c.action_lines(cs.turns[0], cs.folder), ["read: Read page.tsx"])
+fs = next(s for s in S if s.id.startswith("ffff"))
+v("vscode tool call rounds", c.action_lines(fs.turns[0], fs.folder),
+  ["says: Looking for usages.", "search: CartService", "edit src/Cart.cs (+1 −1)", "run [tests] dotnet test"])
+v("vscode rounds files and commands", (fs.turns[0]["files"], fs.turns[0]["commands"]), (["c:/projects/Shop/src/Cart.cs"], ["dotnet test"]))
+v("phases", c.phases(fs), [[0], [1]])
+dd = c.deep_dive(a, c.Repos())
+v("deep dive overview", (len(dd["phases"]), dd["final_state"]["last_checks"], dd["agent_activity"]["edit"]), (1, {"tests": "ok"}, 1))
+d1 = c.deep_dive(a, c.Repos(), 1)
+v("deep dive masked reply", d1["turns"][0]["agent_final_reply"], "Added the CSV export. The api_key=[SECRET] was not used.")
+v("deep dive plans", d1["turns"][0]["agent_plans"], ["- [x] Export class\n- [ ] Tests"])
+v("deep dive commit functions", d1["commits"][0]["changed"], {"Export.cs": []})
+import io, contextlib
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    c.cmd_doctor(None, cfg)
+doc = out.getvalue()
+v("doctor without content", [x for x in ("hunter2", "CSV", "TaxRate", "Invoice", "Rename", "page.tsx", "XYZ123", "CartService") if x in doc], [])
+v("doctor coverage", json.loads(doc)["parsing_coverage"]["VS Code"]["prompts_with_agent_actions"], 2)
 for raw in ("password=hunter2", 'api_key: "abc def"', "postgres://u:pw@h/db", "Bearer abcdefghijklmnop", "ghp_"+"a"*36,
             "Server=x;Password=Zz9!;", "the password is Sunny12", "le mot de passe est Soleil12"):
     m = c.mask(raw); v("mask "+m, any(x in m for x in ("hunter2","abc def",":pw@","abcdefghij","aaaa","Zz9","Sunny","Soleil")), False)

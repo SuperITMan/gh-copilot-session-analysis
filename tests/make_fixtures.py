@@ -35,8 +35,13 @@ cli("aaaa-cli", [
  (z(10,9,3), "user.message", {"content": "injected content", "source": "skill-pdf"}),
  (z(10,9,4), "permission.requested", {"requestId": "p1"}),
  (z(10,9,7), "permission.completed", {"requestId": "p1", "result": {"kind": "approved"}}),
- (z(10,9,8), "tool.execution_start", {"toolCallId": "t1", "toolName": "edit", "arguments": {"path": "C:\\src\\Export.cs"}}),
- (z(10,9,12), "assistant.message", {"content": "ok", "model": "claude-sonnet-5"}),
+ (z(10,9,8), "tool.execution_start", {"toolCallId": "i1", "toolName": "report_intent", "arguments": {"intent": "Adding CSV export"}}),
+ (z(10,9,8), "tool.execution_start", {"toolCallId": "v1", "toolName": "view", "arguments": {"path": "C:\\src\\Invoice.cs"}}),
+ (z(10,9,8), "tool.execution_start", {"toolCallId": "v2", "toolName": "grep", "arguments": {"pattern": "TaxRate"}}),
+ (z(10,9,8), "assistant.message", {"content": "I will add an export class."}),
+ (z(10,9,8), "tool.execution_start", {"toolCallId": "u1", "toolName": "update_todo", "arguments": {"todos": "- [x] Export class\n- [ ] Tests"}}),
+ (z(10,9,8), "tool.execution_start", {"toolCallId": "t1", "toolName": "edit", "arguments": {"path": "C:\\src\\Export.cs", "old_str": "a", "new_str": "a\nb\nc"}}),
+ (z(10,9,12), "assistant.message", {"content": "Added the CSV export. The api_key=XYZ123 was not used.", "model": "claude-sonnet-5"}),
  (z(10,9,12), "session.usage_record", rec(1, 50)),
  (z(10,10,12), "user.message", {"content": "Add the tests"}),
  (z(10,10,14), "tool.execution_start", {"toolCallId": "t2", "toolName": "bash", "arguments": {"command": "cd C:\\src && dotnet test"}}),
@@ -74,9 +79,28 @@ ws = V/"workspaceStorage"/"h1"; (ws/"chatSessions").mkdir(parents=True)
 (ws/"workspace.json").write_text(json.dumps({"folder": "file:///c%3A/projects/Client%20portal"}))
 ops = [{"kind": 0, "v": {"sessionId": "cccc-vs", "creationDate": ms(z(17,14,0)), "requests": []}},
  {"kind": 2, "k": ["requests"], "v": [{"timestamp": ms(z(17,14,4)), "modelId": "copilot/gpt-5", "message": {"text": "Fix the page"}, "response": [{"kind": "a"}]}]},
- {"kind": 2, "k": ["requests", 0, "response"], "i": 0, "v": [{"kind": "textEditGroup", "uri": {"path": "/c:/projects/page.tsx"}}]},
+ {"kind": 2, "k": ["requests", 0, "response"], "i": 0, "v": [
+   {"kind": "toolInvocationSerialized", "toolId": "copilot_readFile", "pastTenseMessage": {"value": "Read [](file:///c%3A/projects/page.tsx)"}},
+   {"value": "The page "}, {"kind": "markdownContent", "content": {"value": "is fixed."}},
+   {"kind": "textEditGroup", "uri": {"path": "/c:/projects/page.tsx"}}]},
  {"kind": 1, "k": ["requests", 0, "modelState"], "v": {"value": 1, "completedAt": ms(z(17,14,10))}},
  {"kind": 1, "k": ["requests", 0, "timeSpentWaiting"], "v": 120000},
  {"kind": 1, "k": ["requests", 0, "result"], "v": {"copilotCredits": 12.5}},
  {"kind": 2, "k": ["requests"], "v": [{"timestamp": ms(z(17,14,15)), "modelId": "copilot/gpt-5", "message": {"text": "Thanks"}, "response": [], "result": {"timings": {"totalElapsed": 60000}, "copilotCredits": 2.5}}]}]
 (ws/"chatSessions"/"cccc-vs.jsonl").write_text("\n".join(map(json.dumps, ops)))
+
+# F: VS Code agent mode, October: tool calls only in toolCallRounds, no edit group or terminal part
+ws = V/"workspaceStorage"/"h2"; (ws/"chatSessions").mkdir(parents=True)
+(ws/"workspace.json").write_text(json.dumps({"folder": "file:///c%3A/projects/Shop"}))
+o = lambda h, m: ms(datetime(2026, 10, 5, h, m, tzinfo=timezone.utc))
+doc = {"sessionId": "ffff-vs", "creationDate": o(9, 0), "requests": [
+ {"timestamp": o(9, 1), "message": {"text": "Rename the cart service"}, "modelState": {"completedAt": o(9, 6)},
+  "response": [{"value": "Renamed."}],
+  "result": {"copilotCredits": 3, "metadata": {"toolCallRounds": [
+    {"response": "Looking for usages.", "toolCalls": [{"name": "grep_search", "arguments": json.dumps({"query": "CartService"})}]},
+    {"response": "", "toolCalls": [{"name": "replace_string_in_file", "arguments": json.dumps(
+        {"filePath": "c:/projects/Shop/src/Cart.cs", "oldString": "CartService", "newString": "BasketService"})},
+                                   {"name": "run_in_terminal", "arguments": json.dumps({"command": "dotnet test"})}]}]}}},
+ {"timestamp": o(14, 0), "message": {"text": "Update the docs"}, "modelState": {"completedAt": o(14, 2)},
+  "response": [{"value": "Docs updated."}], "result": {"copilotCredits": 1}}]}
+(ws/"chatSessions"/"ffff-vs.json").write_text(json.dumps(doc))

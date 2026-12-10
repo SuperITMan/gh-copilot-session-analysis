@@ -7,6 +7,8 @@ Python 3.9+, no dependencies. Copilot's logs are read, never modified. Pull requ
   python copilot_report.py list           [--month YYYY-MM | --all] [--project P] [--search T] [--sort date|human|prompts]
   python copilot_report.py find           [WORD ...] [--period P] [--project P] [--git] [--limit N]
   python copilot_report.py extract        ID [--all-turns]
+  python copilot_report.py deep-dive      ID [--phase N]
+  python copilot_report.py doctor
   python copilot_report.py annotate       ID --file note.json
   python copilot_report.py annotate-month YYYY-MM --file note.json
   python copilot_report.py report         [--month YYYY-MM | --session ID] [--output file.html]
@@ -226,7 +228,9 @@ class Session:
 
     def add_turn(self, start, prompt):
         self.turns.append({"start": start, "end": start, "prompt": prompt or "",
-                           "waits": [], "files": [], "commands": [], "failed": []})
+                           "waits": [], "files": [], "commands": [], "failed": [],
+                           # what the agent did and said: [{"verb", "target", "ok", "added", "removed"}], texts
+                           "actions": [], "replies": [], "intents": [], "plans": []})
 
     @property
     def start(self):
@@ -313,10 +317,80 @@ def files_and_commands(args) -> tuple:
     return files, commands
 
 
+# Tool names of Copilot CLI and VS Code, grouped by what the agent was doing.
+TOOL_VERBS = [
+    ("intent", r"report_intent"),
+    ("plan", r"exit_plan_mode|plan"),
+    ("todo", r"todo"),
+    ("delegate", r"^task$|subagent|delegate|^agent"),
+    ("ask", r"ask_user|ask_question|askquestions"),
+    ("edit", r"edit|str_replace|replace_string|insert|apply_patch|write|create|new_file|notebook"),
+    ("run", r"bash|powershell|shell|terminal|run_in|^run|execute|command"),
+    ("search", r"grep|glob|search|find|rg|list_code_usages|usages|list_dir|^ls"),
+    ("read", r"view|read|get_file|open_file|cat|problems|changes|get_errors"),
+    ("fetch", r"fetch|web|http|url|browser"),
+]
+TOOL_VERBS = [(v, re.compile(r, re.I)) for v, r in TOOL_VERBS]
+TARGET_KEYS = ("path", "file_path", "filePath", "filepath", "dirPath", "pattern", "query", "regex", "command",
+               "url", "urls", "description", "intent", "summary", "title", "prompt", "question")
+
+
+def lines(text) -> int:
+    return len(text.splitlines()) if isinstance(text, str) and text else 0
+
+
+def todo_text(v) -> str:
+    """A todo list given as text or as items with a title and a status."""
+    if isinstance(v, str):
+        return v
+    items = []
+    for x in v if isinstance(v, list) else []:
+        x = as_dict(x)
+        title = x.get("title") or x.get("content") or x.get("description")
+        if isinstance(title, str):
+            items.append(f"[{x.get('status') or ''}] {title}")
+    return "\n".join(items)
+
+
+def tool_action(name: str, args) -> dict:
+    """What a tool call did, in one line: verb, target, size of the change. Never its output."""
+    a = args if isinstance(args, dict) else {}
+    if isinstance(args, str):
+        try:
+            a = as_dict(json.loads(args))       # VS Code stores the arguments as JSON text
+        except ValueError:
+            a = {"input": args}
+    if name == "str_replace_editor" and a.get("command") == "view":
+        verb = "read"
+    else:
+        verb = next((v for v, r in TOOL_VERBS if r.search(name)), name or "tool")
+    target = next((a[k] for k in TARGET_KEYS if isinstance(a.get(k), (str, list)) and a.get(k)), "")
+    if isinstance(target, list):
+        target = ", ".join(str(x) for x in target[:5])
+    act = {"verb": verb, "tool": name, "target": target, "ok": None, "added": 0, "removed": 0, "text": ""}
+    if verb == "edit":
+        patch = a.get("input") or a.get("patch")
+        if isinstance(patch, str) and "*** " in patch:
+            body = [x for x in patch.splitlines() if not x.startswith("***")]
+            act["added"] = sum(x.startswith("+") for x in body)
+            act["removed"] = sum(x.startswith("-") for x in body)
+            act["target"] = act["target"] if act["target"] != patch else ", ".join(
+                re.findall(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", patch, re.M))
+        else:
+            act["added"] = lines(a.get("new_str") or a.get("newString") or a.get("file_text") or a.get("content")
+                                 or a.get("code") or a.get("text"))
+            act["removed"] = lines(a.get("old_str") or a.get("oldString"))
+    elif verb in ("plan", "todo", "delegate", "intent"):
+        act["text"] = (todo_text(a.get("todos") or a.get("todoList")) if verb == "todo" else
+                       next((a[k] for k in ("plan", "summary", "prompt", "description", "intent", "content")
+                             if isinstance(a.get(k), str)), ""))
+    return act
+
+
 def read_cli(path: Path, ids: set, seen_calls: set):
     s = Session(path.parent.name, "Copilot CLI")
     waits: dict = {}
-    calls: dict = {}                    # toolCallId -> (turn, commands), to spot failed commands
+    calls: dict = {}                    # toolCallId -> (turn, commands, action), to spot failed calls
     total, base, call_sum = 0.0, 0.0, 0.0
     has_calls = foreign_calls = False
     last_cumulative = last_response = None
@@ -374,6 +448,9 @@ def read_cli(path: Path, ids: set, seen_calls: set):
                     turn["end"] = max(turn["end"], when)
                 if kind == "assistant.message":
                     last_response = when
+                    if turn and isinstance(data.get("content"), str) and data["content"].strip():
+                        turn["replies"].append(data["content"])
+                        turn["actions"].append({"verb": "says", "text": data["content"]})
                     if isinstance(data.get("model"), str):
                         s.models[data["model"]] = s.models.get(data["model"], 0) + 1
                 if kind == "tool.execution_start" and turn:
@@ -388,14 +465,21 @@ def read_cli(path: Path, ids: set, seen_calls: set):
                         f, c = ([p] if isinstance(p, str) and not is_view else []), []
                     turn["files"] += f
                     turn["commands"] += c
-                    if c:
-                        calls[data.get("toolCallId")] = (turn, c)
+                    act = tool_action(name, args)
+                    turn["actions"].append(act)
+                    if act["verb"] == "intent" and act["text"]:
+                        turn["intents"].append(act["text"])
+                    elif act["verb"] in ("plan", "todo") and act["text"]:
+                        turn["plans"].append(act["text"])
+                    calls[data.get("toolCallId")] = (turn, c, act)
                 elif kind == "tool.execution_complete":
                     if turn and data.get("toolCallId") in waits:
                         turn["waits"].append((waits.pop(data["toolCallId"]), when))
                     done = calls.pop(data.get("toolCallId"), None)
-                    if done and data.get("success") is False:   # field name not yet checked on real logs
-                        done[0]["failed"] += done[1]
+                    if done and isinstance(data.get("success"), bool):   # field name not yet checked on real logs
+                        done[2]["ok"] = data["success"]
+                        if not data["success"]:
+                            done[0]["failed"] += done[1]
 
             if kind == "session.usage_record":
                 u = as_dict(data.get("usage"))
@@ -543,6 +627,7 @@ def read_vscode(path: Path, folder):
             s.credits.append((start, credit))
         elif not (isinstance(r.get("modelId"), str) and "/" in r["modelId"] and not r["modelId"].startswith("copilot/")):
             s.credits_complete = False
+        read_vscode_agent(turn, r, meta)
         for part in r.get("response") or []:
             if not isinstance(part, dict):
                 continue
@@ -568,6 +653,65 @@ def read_vscode(path: Path, folder):
             s.credits.append((s.turns[-1]["start"], max(0.0, missing)))
         s.credits_complete = True
     return s
+
+
+def vscode_message(v) -> str:
+    """Text of a VS Code message ("Read [](file:///c:/x/y.cs)"), with links reduced to their file name."""
+    text = v if isinstance(v, str) else as_dict(v).get("value") if isinstance(as_dict(v).get("value"), str) else ""
+    return re.sub(r"\[([^\]]*)\]\((?:file|vscode[\w-]*):[^)]*?([^/)]+)\)", lambda m: m.group(1) or unquote(m.group(2)), text)
+
+
+def read_vscode_agent(turn: dict, r: dict, meta: dict) -> None:
+    """The agent's text and tool calls in a VS Code request, in order."""
+    for part in r.get("response") or []:
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("kind")
+        if kind in (None, "markdownContent") and vscode_message(part.get("value") or part.get("content")):
+            text = vscode_message(part.get("value") or part.get("content"))
+            if turn["actions"] and turn["actions"][-1]["verb"] == "says":
+                turn["actions"][-1]["text"] += text         # a reply arrives in several pieces
+            else:
+                turn["actions"].append({"verb": "says", "text": text})
+        elif kind in ("toolInvocation", "toolInvocationSerialized"):
+            name = str(part.get("toolId") or part.get("toolName") or "")
+            act = tool_action(name, part.get("arguments") or part.get("input"))
+            if not act["target"]:       # no arguments recorded: VS Code's own description of the call
+                act["target"] = vscode_message(part.get("pastTenseMessage") or part.get("invocationMessage"))
+                act["described"] = True
+            data = as_dict(part.get("toolSpecificData"))
+            if data.get("kind") == "todoList" or "todo" in name.lower():
+                act["verb"], act["text"] = "todo", todo_text(data.get("todoList") or data.get("todos")) or act["text"]
+            turn["actions"].append(act)
+    # Agent mode also keeps the tool calls of each round, with their arguments
+    rounds = [as_dict(x) for x in meta.get("toolCallRounds") or [] if isinstance(x, dict)]
+    if rounds and not any(a["verb"] != "says" for a in turn["actions"]):
+        says = [a for a in turn["actions"] if a["verb"] == "says"]
+        turn["actions"] = []
+        for rnd in rounds:
+            if isinstance(rnd.get("response"), str) and rnd["response"].strip():
+                turn["actions"].append({"verb": "says", "text": rnd["response"]})
+            for call in rnd.get("toolCalls") or []:
+                call = as_dict(call)
+                turn["actions"].append(tool_action(str(call.get("name") or ""), call.get("arguments")))
+        if says and (not turn["actions"] or turn["actions"][-1].get("text") != says[-1]["text"]):
+            turn["actions"].append(says[-1])
+    for act in turn["actions"]:
+        if act["verb"] == "says":
+            turn["replies"].append(act["text"])
+        elif act["verb"] in ("plan", "todo") and act.get("text"):
+            turn["plans"].append(act["text"])
+        elif act["verb"] == "intent" and act.get("text"):
+            turn["intents"].append(act["text"])
+        elif act["verb"] == "edit" and not any(isinstance(p, dict) and p.get("kind") == "textEditGroup"
+                                               for p in r.get("response") or []):
+            path = act["target"]
+            if isinstance(path, str) and path and not act.get("described"):
+                turn["files"].append(path)                  # no edit group recorded: use the tool's file
+        elif act["verb"] == "run" and isinstance(act["target"], str) and act["target"] and not act.get("described"):
+            if not any(as_dict(p.get("toolSpecificData")).get("kind") == "terminal"
+                       for p in r.get("response") or [] if isinstance(p, dict)):
+                turn["commands"].append(act["target"])
 
 
 def read_vscode_json(path: Path):
@@ -685,6 +829,28 @@ class Repos:
                         "insertions": sum(int(m.group(1)) for m in changes if m.group(1) != "-"),
                         "deletions": sum(int(m.group(2)) for m in changes if m.group(2) != "-")})
         return res
+
+    def functions(self, root, commit: str) -> dict:
+        """Functions or sections touched by a commit, from the diff's hunk headers: {file: [names]}."""
+        raw = run(["git", "show", "-U0", "--format=", "--no-color", "--no-ext-diff", commit], root) or ""
+        res, current = {}, None
+        for line in raw.splitlines():
+            m = re.match(r"^diff --git a/.* b/(.+)$", line)
+            if m:
+                current = m.group(1)
+                res.setdefault(current, [])
+                continue
+            m = re.match(r"^@@ [^@]* @@ ?(.*)$", line)
+            if m and current and m.group(1).strip():
+                name = truncate(mask(m.group(1).strip()), 120)
+                if name not in res[current] and len(res[current]) < 10:
+                    res[current].append(name)
+        return res
+
+    def uncommitted(self, folder) -> list:
+        root = self.root(folder)
+        raw = run(["git", "status", "--porcelain"], root) if root else None
+        return [x[3:].strip().strip('"') for x in (raw or "").splitlines() if len(x) > 3]
 
     def forge(self, root):
         if root not in self.forges:
@@ -1009,6 +1175,142 @@ def cmd_find(args, config):
         print(f"\n{len(found) - args.limit} more: add words or narrow the period.")
 
 
+PHASE_GAP = timedelta(hours=1)          # a longer pause starts a new phase
+PHASE_TURNS = 20                        # at most this many prompts per phase page
+
+
+def phases(s: Session) -> list:
+    """The session cut into phases: lists of turn indexes, at long pauses, day changes and every 20 prompts."""
+    res = []
+    for i, t in enumerate(s.turns):
+        prev = s.turns[i - 1] if i else None
+        if (not res or len(res[-1]) >= PHASE_TURNS or t["start"] - prev["end"] > PHASE_GAP
+                or t["start"].astimezone().date() != prev["start"].astimezone().date()):
+            res.append([])
+        res[-1].append(i)
+    return res
+
+
+def action_lines(t: dict, folder) -> list:
+    """The agent's actions in a turn, one line each, consecutive reads and searches grouped."""
+    out, group = [], None
+    acts = t["actions"]
+    final = max((i for i, a in enumerate(acts) if a["verb"] == "says"), default=None)
+    for i, a in enumerate(acts):
+        verb = a["verb"]
+        target = a.get("target") or ""
+        if verb in ("edit", "read") and isinstance(target, str) and target:
+            target = rel_path(target, folder)
+        target = truncate(mask(" ".join(str(target).split())), 160)
+        if verb in ("read", "search") and group and group[0] == verb:
+            group[1].append(target)
+            continue
+        if group:
+            out.append(f"{group[0]}: " + ", ".join(group[1][:8]) + (f" (+{len(group[1]) - 8} more)" if len(group[1]) > 8 else ""))
+            group = None
+        if verb in ("read", "search"):
+            group = (verb, [target])
+        elif verb == "says":
+            if i != final:
+                out.append("says: " + truncate(mask(" ".join(a["text"].split())), 400))
+        elif verb == "edit":
+            size = f" (+{a['added']} −{a['removed']})" if a["added"] or a["removed"] else ""
+            out.append(f"edit {target}{size}" + (" → failed" if a["ok"] is False else ""))
+        elif verb == "run":
+            status = {True: " → ok", False: " → failed"}.get(a["ok"], "")
+            out.append(f"run [{command_kind(target)}] {target}{status}")
+        elif verb in ("plan", "todo"):
+            out.append(f"{verb} updated (see plans)")
+        elif verb in ("intent", "delegate", "ask", "fetch"):
+            out.append(f"{verb}: {truncate(mask(' '.join((a.get('text') or target).split())), 300)}")
+        else:
+            out.append(f"{verb}: {target}".rstrip(": "))
+    if group:
+        out.append(f"{group[0]}: " + ", ".join(group[1][:8]) + (f" (+{len(group[1]) - 8} more)" if len(group[1]) > 8 else ""))
+    return out if len(out) <= 150 else out[:150] + [f"… {len(out) - 150} more actions"]
+
+
+def last_status(s: Session) -> dict:
+    """Outcome of the last test and build runs, when Copilot recorded it."""
+    res = {}
+    for t in s.turns:
+        for a in t["actions"]:
+            if a["verb"] == "run" and isinstance(a.get("target"), str):
+                kind = command_kind(a["target"])
+                if kind in ("tests", "build", "lint and format"):
+                    res[kind] = {None: "status not recorded", True: "ok", False: "failed"}[a["ok"]]
+    return res
+
+
+def deep_dive(s: Session, repos: Repos, phase=None) -> dict:
+    """Everything known about a session, for an analysis read phase by phase."""
+    parts = phases(s)
+    if phase is not None:
+        if not 1 <= phase <= len(parts):
+            sys.exit(f"This session has {len(parts)} phase(s): give --phase 1 to {len(parts)}.")
+        idx = parts[phase - 1]
+        turns = [s.turns[i] for i in idx]
+        lo, hi = turns[0]["start"], max(t["end"] for t in turns) + COMMIT_MARGIN
+        commits = [c for c in repos.commits(s) if lo <= c["date"] <= hi]
+        return {
+            "id": s.id, "phase": phase, "phases_total": len(parts),
+            "from": lo.astimezone().strftime("%Y-%m-%d %H:%M"),
+            "to": max(t["end"] for t in turns).astimezone().strftime("%Y-%m-%d %H:%M"),
+            "turns": [{
+                "prompt_number": i + 1,
+                "date": t["start"].astimezone().strftime("%Y-%m-%d %H:%M"),
+                "prompt": truncate(mask(t["prompt"]), 4000),
+                "agent_intents": [truncate(mask(x), 160) for x in dict.fromkeys(t["intents"])][:12],
+                "agent_actions": action_lines(t, s.folder),
+                "agent_plans": [truncate(mask(x), 1500) for x in t["plans"][-2:]],
+                "agent_final_reply": truncate(mask(t["replies"][-1]), 3000) if t["replies"] else "",
+                "files_changed": sorted({mask(rel_path(f, s.folder)) for f in t["files"]})[:40],
+                "failed_commands": [truncate(mask(c), 200) for c in t["failed"][:10]],
+            } for i, t in zip(idx, turns)],
+            "commits": [{"title": c["title"], "body": truncate(c["body"], 800), "date": c["date"].astimezone().strftime("%Y-%m-%d %H:%M"),
+                         "insertions": c["insertions"], "deletions": c["deletions"],
+                         "changed": repos.functions(repos.root(s.folder), c["hash"])} for c in commits[:30]],
+        }
+    commits = repos.commits(s)
+    prs = repos.pull_requests(s, commits)
+    edited = {rel_path(f, s.folder) for t in s.turns for f in t["files"]}
+    pending = [mask(x) for x in repos.uncommitted(s.folder) if any(x.endswith(e) or e.endswith(x) for e in edited)]
+    verbs: dict = {}
+    for t in s.turns:
+        for a in t["actions"]:
+            verbs[a["verb"]] = verbs.get(a["verb"], 0) + 1
+    res = {
+        "id": s.id, "source": s.source, "project": s.project, "branches": sorted(s.branches),
+        "how_to_read": f"Overview only. Read each phase with `deep-dive {s.id[:13]} --phase N`, from 1 to {len(parts)}, "
+                       "before writing anything.",
+        "agent_activity": dict(sorted(verbs.items(), key=lambda x: -x[1])),
+        "phases": [{
+            "phase": n, "prompts": len(idx),
+            "from": s.turns[idx[0]]["start"].astimezone().strftime("%Y-%m-%d %H:%M"),
+            "to": max(s.turns[i]["end"] for i in idx).astimezone().strftime("%Y-%m-%d %H:%M"),
+            "first_prompt": truncate(mask(" ".join(s.turns[idx[0]]["prompt"].split())), 300),
+            "agent_intents": [truncate(mask(x), 120) for x in dict.fromkeys(x for i in idx for x in s.turns[i]["intents"])][:10],
+            "files_changed": len({f for i in idx for f in s.turns[i]["files"]}),
+            "agent_actions": sum(len(s.turns[i]["actions"]) for i in idx),
+        } for n, idx in enumerate(parts, 1)],
+        "final_state": {
+            "last_checks": last_status(s),
+            "edited_files_still_uncommitted_now": pending[:40],
+            "last_prompt": truncate(mask(s.turns[-1]["prompt"]), 600),
+            "last_agent_reply": truncate(mask(s.turns[-1]["replies"][-1]), 1500) if s.turns[-1]["replies"] else "",
+        },
+        "work_done": work_done(s, commits, prs),
+    }
+    if repos.no_pr:
+        res["work_done"]["pull_requests"] = "not available: gh (GitHub) or glab (GitLab) missing or not signed in"
+    return res
+
+
+def cmd_deep_dive(args, _config):
+    s = find(load_sessions(), args.id)
+    print(json.dumps(deep_dive(s, Repos(), args.phase), ensure_ascii=False, indent=2))
+
+
 def cmd_extract(args, _config):
     s = find(load_sessions(), args.id)
     repos = Repos()
@@ -1028,6 +1330,8 @@ def cmd_extract(args, _config):
             "files_changed": sorted({mask(rel_path(f, s.folder)) for f in t["files"]})[:30],
             "commands": [truncate(mask(c), 200) for c in t["commands"][:15]],
             "failed_commands": len(t["failed"]),
+            "agent_intents": [truncate(mask(x), 120) for x in dict.fromkeys(t["intents"])][:8],
+            "agent_final_reply": truncate(mask(t["replies"][-1]), 600) if t["replies"] else "",
         } for t in turns],
         "existing_annotation": load_notes()["sessions"].get(s.id),
     }
@@ -1082,6 +1386,106 @@ def cmd_annotate(args, config):
     if check:
         print(f"Estimate to confirm: {check}")
         print('Ask the user to confirm or correct it, then save again, with "estimate_confirmed": true if confirmed.')
+
+
+SAFE_KEY = re.compile(r"[A-Za-z_$][\w.$-]{0,40}")
+
+
+def shape(v, depth=2):
+    """Structure of a value: key names and types only, never the values."""
+    if isinstance(v, dict):
+        if depth == 0:
+            return "object"
+        res = {}
+        for k, x in v.items():
+            k = k if isinstance(k, str) and SAFE_KEY.fullmatch(k) else "<other key>"
+            res[k] = shape(x, depth - 1)
+        return res
+    if isinstance(v, list):
+        return "list" if depth == 0 or not v else [shape(v[0], depth - 1)]
+    return "null" if v is None else type(v).__name__
+
+
+def merge_shape(store: dict, key: str, sh) -> None:
+    store.setdefault(key, {"count": 0, "shape": sh})
+    store[key]["count"] += 1
+    old = store[key]["shape"]
+    if isinstance(old, dict) and isinstance(sh, dict):
+        for k, x in sh.items():
+            old.setdefault(k, x)
+
+
+def safe_name(x) -> str:
+    return x if isinstance(x, str) and SAFE_KEY.fullmatch(x) else "<other>"
+
+
+def cmd_doctor(args, _config):
+    """Field names and counts found in the logs, and what the parsing got from them. No content at all."""
+    cli: dict = {"files": 0, "events": {}, "tools": {}, "tool_arguments": {}}
+    for path in sorted((copilot_dir() / "session-state").glob("*/events.jsonl")):
+        cli["files"] += 1
+        with path.open("r", encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                kind = safe_name(ev.get("type"))
+                merge_shape(cli["events"], kind, {k: shape(v) for k, v in ev.items() if k != "type"})
+                data = as_dict(ev.get("data"))
+                if kind == "tool.execution_start":
+                    name = safe_name(data.get("toolName"))
+                    cli["tools"][name] = cli["tools"].get(name, 0) + 1
+                    merge_shape(cli["tool_arguments"], name, shape(data.get("arguments"), 1))
+    vs: dict = {"files": 0, "session": {}, "request": {}, "result": {}, "metadata": {}, "response_parts": {},
+                "tool_specific_data": {}, "tools": {}, "tool_call_rounds": {}}
+    for base in vscode_dirs():
+        for path in sorted(base.glob("workspaceStorage/*/chatSessions/*.json*")) + \
+                sorted(base.glob("globalStorage/emptyWindowChatSessions/*.json*")):
+            doc = read_vscode_json(path) if path.suffix == ".json" else replay(path)
+            if not doc:
+                continue
+            vs["files"] += 1
+            merge_shape(vs["session"], "session", shape({k: v for k, v in doc.items() if k != "requests"}, 1))
+            for r in doc.get("requests") or []:
+                r = as_dict(r)
+                merge_shape(vs["request"], "request", shape(r, 1))
+                result = as_dict(r.get("result"))
+                merge_shape(vs["result"], "result", shape(result, 1))
+                merge_shape(vs["metadata"], "metadata", shape(as_dict(result.get("metadata")), 1))
+                for rnd in as_dict(result.get("metadata")).get("toolCallRounds") or []:
+                    merge_shape(vs["tool_call_rounds"], "round", shape(rnd, 2))
+                    for call in as_dict(rnd).get("toolCalls") or []:
+                        name = safe_name(as_dict(call).get("name"))
+                        vs["tools"][name] = vs["tools"].get(name, 0) + 1
+                for part in r.get("response") or []:
+                    part = as_dict(part)
+                    merge_shape(vs["response_parts"], safe_name(part.get("kind") or "(no kind)"), shape(part, 1))
+                    if part.get("toolSpecificData"):
+                        tsd = as_dict(part["toolSpecificData"])
+                        merge_shape(vs["tool_specific_data"], safe_name(tsd.get("kind") or "(no kind)"), shape(tsd, 1))
+                    if part.get("toolId"):
+                        name = safe_name(part["toolId"])
+                        vs["tools"][name] = vs["tools"].get(name, 0) + 1
+    coverage = {}
+    for s in load_sessions():
+        c = coverage.setdefault(s.source, {"sessions": 0, "prompts": 0, "prompts_with_files": 0, "prompts_with_commands": 0,
+                                           "prompts_with_agent_actions": 0, "prompts_with_agent_reply": 0,
+                                           "commands_with_status": 0, "sessions_without_cost": 0, "unknown_ends": 0})
+        c["sessions"] += 1
+        c["prompts"] += len(s.turns)
+        c["sessions_without_cost"] += not s.credits
+        c["unknown_ends"] += s.unknown_ends
+        for t in s.turns:
+            c["prompts_with_files"] += bool(t["files"])
+            c["prompts_with_commands"] += bool(t["commands"])
+            c["prompts_with_agent_actions"] += any(a["verb"] != "says" for a in t["actions"])
+            c["prompts_with_agent_reply"] += bool(t["replies"])
+            c["commands_with_status"] += sum(a["verb"] == "run" and a.get("ok") is not None for a in t["actions"])
+    print(json.dumps({"note": "Structure only: field names, types and counts. No prompt, reply, path or value.",
+                      "parsing_coverage": coverage, "copilot_cli": cli, "vscode": vs}, ensure_ascii=False, indent=1))
 
 
 def cmd_annotate_month(args, _config):
@@ -1451,6 +1855,12 @@ def main():
     c.add_argument("--limit", type=int, default=10)
     c.add_argument("--git", action="store_true", help="also search commit messages and pull or merge request titles")
     c.set_defaults(f=cmd_find)
+    c = sp.add_parser("deep-dive", help="full analysis of a session: overview, then each phase with --phase N")
+    c.add_argument("id")
+    c.add_argument("--phase", type=int)
+    c.set_defaults(f=cmd_deep_dive)
+    c = sp.add_parser("doctor", help="field names found in the logs and parsing coverage, without any content")
+    c.set_defaults(f=cmd_doctor)
     c = sp.add_parser("extract", help="filtered extract of a session, to write its summary")
     c.add_argument("id")
     c.add_argument("--all-turns", action="store_true", help="do not omit the middle of long sessions")
