@@ -29,6 +29,7 @@ Copilot skill (`copilot-session-report/`) that measures Copilot CLI and VS Code 
 - Unverified field names, to check on real logs: CLI `tool.execution_complete` → `data.success` (failed commands); VS Code terminal `exitCode` / `terminalCommandState.exitCode`.
 - glab not installed in the dev container: the GitLab path is tested by stubbing `run()` in `tests/check.py`, never against a real GitLab. glab placeholders (`:id`, `:fullpath`…) work in the endpoint path; query parameters go through `-X GET -f key=value`.
 - VS Code and VS Code Insiders only: VSCodium is not supported.
+- User feedback (2026-12-10): on a real session, the analysis from `extract` is "very partial, useless as is". Deep-dive proposal sent, awaiting decisions: (1) check first which `work_done` sections are empty on real logs (likely parsing gaps); (2) read the agent's own text (final reply per turn, intents, plans, todo lists), which the current decision excludes; (3) every tool call as an action line; (4) changed functions from commit hunk headers; (5) phases read in full, page by page, then a synthesis.
 
 ## Next step
 Run `list` on real logs, note "not available" costs and missing sessions, adapt the parsing, then compare a month's total with GitHub's usage report. Check `work_done.commands` failures and the glab MR lookup on a real GitLab repository. The logs contain work prompts: inspect field names, not contents, and never modify them.
