@@ -5,7 +5,7 @@ Python 3.9+, no dependencies. Copilot's logs are read, never modified. Pull requ
 (GitHub), merge requests with glab (GitLab).
 
   python copilot_report.py list           [--month YYYY-MM | --all] [--project P] [--search T] [--sort date|human|prompts]
-  python copilot_report.py find           [WORD ...] [--period P] [--project P] [--limit N]
+  python copilot_report.py find           [WORD ...] [--period P] [--project P] [--git] [--limit N]
   python copilot_report.py extract        ID [--all-turns]
   python copilot_report.py annotate       ID --file note.json
   python copilot_report.py annotate-month YYYY-MM --file note.json
@@ -38,7 +38,9 @@ DEFAULT_CONFIG = {
     "eur_per_usd": None,        # optional: required with hourly_rate_eur
     "hours_per_day": 8,         # converts estimates given in days or weeks
     "days_per_week": 5,
+    "estimate_check_ratio": 20,  # an estimate above this many times the human time is checked with the user
 }
+ESTIMATE_CHECK_MIN = 240        # below 4 h, an estimate cannot swing a month: not checked however high the ratio
 # Estimates of the time without Copilot: the user answers in hours, days or weeks, the script converts.
 ESTIMATE_UNITS = {"minutes": ("min", "mins", "minute", "minutes"), "hours": ("h", "hr", "hrs", "hour", "hours"),
                   "days": ("d", "day", "days"), "weeks": ("w", "wk", "wks", "week", "weeks")}
@@ -76,7 +78,7 @@ def load_config() -> dict:
     if not path.exists():
         write_json(path, DEFAULT_CONFIG)
     config = {**DEFAULT_CONFIG, **read_json(path, {})}
-    for key in ("pause_cap_min", "hourly_rate_eur", "eur_per_usd", "hours_per_day", "days_per_week"):
+    for key in ("pause_cap_min", "hourly_rate_eur", "eur_per_usd", "hours_per_day", "days_per_week", "estimate_check_ratio"):
         v = config[key]
         if v is None and key in ("hourly_rate_eur", "eur_per_usd"):
             continue
@@ -121,6 +123,23 @@ def estimate_minutes(note: dict, config: dict):
     hours = {"minutes": 1 / 60, "hours": 1, "days": config["hours_per_day"],
              "weeks": config["hours_per_day"] * config["days_per_week"]}[e[1]]
     return e[0] * hours * 60
+
+
+def estimate_check(note: dict, human_min: float, config: dict):
+    """Why an estimate looks doubtful and must be confirmed by the user, or None. Never suggests a value."""
+    if not note or note.get("status") == "abandoned" or note.get("estimate_confirmed"):
+        return None
+    without = estimate_minutes(note, config)
+    if without is None:
+        return None
+    if without < human_min:
+        return (f"{estimate_text(note)} without Copilot is less than the {duration(human_min)} of human time "
+                "measured: the time saved will be negative. Check the value and the unit.")
+    ratio = config["estimate_check_ratio"]
+    if without >= ESTIMATE_CHECK_MIN and without > ratio * max(human_min, 1):
+        return (f"{estimate_text(note)} without Copilot is more than {qty(ratio)} times the {duration(human_min)} "
+                "of human time measured. Check that it is working time for this result only.")
+    return None
 
 
 def estimate_text(note: dict) -> str:
@@ -921,8 +940,9 @@ def plain(text: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFD", text.lower()) if unicodedata.category(c) != "Mn")
 
 
-def find_sessions(sessions: list, words: list, period=None, project=None) -> list:
-    """Candidates for a session the user remembers, best first: [(session, matched words)]."""
+def find_sessions(sessions: list, words: list, period=None, project=None, repos=None) -> list:
+    """Candidates for a session the user remembers, best first: [(session, matched words)].
+    With repos, the session's commit messages and pull or merge request titles are searched too."""
     words = [plain(w) for w in words if w.strip()]
     res = []
     for s in sessions:
@@ -932,6 +952,10 @@ def find_sessions(sessions: list, words: list, period=None, project=None) -> lis
             continue
         haystack = plain(" ".join([s.project, *s.branches] + [t["prompt"] for t in s.turns] +
                                   [f for t in s.turns for f in t["files"]]))
+        if repos and words:
+            commits = repos.commits(s)
+            haystack += " " + plain(" ".join([c["title"] + " " + c["body"] for c in commits] +
+                                             [p["title"] for p in repos.pull_requests(s, commits)]))
         matched = [w for w in words if w in haystack or (len(w) > 3 and w.endswith("s") and w[:-1] in haystack)]
         if words and not matched:
             continue
@@ -942,7 +966,8 @@ def find_sessions(sessions: list, words: list, period=None, project=None) -> lis
 def cmd_find(args, config):
     period = find_period(args.period) if args.period else None
     notes = load_notes()["sessions"]
-    found = find_sessions(load_sessions(), args.words, period, args.project)
+    repos = Repos() if args.git else None
+    found = find_sessions(load_sessions(), args.words, period, args.project, repos)
     where = (f"between {period[0]:%Y-%m-%d} and {period[1] - timedelta(days=1):%Y-%m-%d}" if period else "in all months")
     if not found:
         print(f"No session found {where} matching the criteria.")
@@ -951,6 +976,8 @@ def cmd_find(args, config):
     best = len(found[0][1])
     # One candidate, or a single one matching more words than all the others: suggest it for confirmation
     suggested = found[0][0] if len(found) == 1 or (args.words and best > len(found[1][1])) else None
+    if repos and repos.no_pr:
+        print("Pull or merge requests not searched: gh (GitHub) or glab (GitLab) missing or not signed in.")
     print(f"{len(found)} candidate session(s) {where}" + (f", searched words: {', '.join(args.words)}" if args.words else ""))
     if suggested:
         print(f"Suggested: {suggested.id[:13]} (ask the user to confirm)")
@@ -968,6 +995,13 @@ def cmd_find(args, config):
               + (f", matches: {', '.join(matched)}" if args.words else ""))
         if n:
             print(f"   Title: {n['title']}")
+        if repos:
+            commits = repos.commits(s)
+            prs = repos.pull_requests(s, commits)
+            if commits:
+                print(f"   Commits: {plural(len(commits), 'commit')}, e.g. {truncate(commits[0]['title'], 100)}")
+            for pr in prs[:2]:
+                print(f"   {review_ref(pr)}: {truncate(pr['title'], 100)} ({pr['state']})")
         print(f"   First prompt: {truncate(mask(' '.join(s.turns[0]['prompt'].split())), 140)}")
         if len(s.turns) > 1:
             print(f"   Last prompt: {truncate(mask(' '.join(s.turns[-1]['prompt'].split())), 140)}")
@@ -1026,6 +1060,8 @@ def cmd_annotate(args, config):
     for key in ("context", "impact"):
         if note.get(key) is not None and not isinstance(note[key], str):
             errors.append(f'"{key}" must be text or null')
+    if note.get("estimate_confirmed") not in (None, True, False):
+        errors.append('"estimate_confirmed" must be true or false')
     if errors:
         sys.exit("Note rejected: " + "; ".join(errors) + ".")
     optional = {k: mask(note[k].strip()) if isinstance(note.get(k), str) and note[k].strip() else None
@@ -1035,11 +1071,17 @@ def cmd_annotate(args, config):
         "status": note["status"], "title": mask(note["title"].strip()), "summary": mask(note["summary"].strip()),
         **optional, "time_without_copilot": {"value": given[0], "unit": given[1]} if given else None,
         "annotated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+    if given and note.get("estimate_confirmed"):
+        notes["sessions"][s.id]["estimate_confirmed"] = True
     write_json(data_dir() / "annotations.json", notes)
     saved = notes["sessions"][s.id]
     detail = (f" Time without Copilot: {estimate_text(saved)} = {duration(estimate_minutes(saved, config))}."
               if given else "")
     print(f"Session {s.id[:13]} saved.{detail}")
+    check = estimate_check(saved, minutes(s.human_intervals(timedelta(minutes=config["pause_cap_min"]))), config)
+    if check:
+        print(f"Estimate to confirm: {check}")
+        print('Ask the user to confirm or correct it, then save again, with "estimate_confirmed": true if confirmed.')
 
 
 def cmd_annotate_month(args, _config):
@@ -1069,7 +1111,7 @@ def analyse(sessions: list, notes: dict, config: dict, period, repos: Repos) -> 
              "prs": repos.pull_requests(s, commits),
              "prompts": sum(period[0] <= t["start"] < period[1] for t in s.turns),
              "start": min(t["start"] for t in s.turns if period[0] <= t["start"] < period[1]),
-             "gain": None, "gain_other_month": False}
+             "gain": None, "gain_other_month": False, "estimate_check": estimate_check(note, minutes(human), config)}
         if note:
             # an abandoned session saved nothing: its human time is a loss
             without = 0 if note["status"] == "abandoned" else estimate_minutes(note, config)
@@ -1101,6 +1143,7 @@ def analyse(sessions: list, notes: dict, config: dict, period, repos: Repos) -> 
                                key=lambda x: -(x[1]["credits"] or 0)),
             "statuses": {k: sum(bool(f["note"]) and f["note"]["status"] == k for f in cards) for k in STATUSES},
             "to_describe": sum(not f["note"] for f in cards),
+            "to_confirm": [f["s"].id[:13] for f in cards if f["estimate_check"]],
             "unknown_ends": sum(f["s"].unknown_ends for f in cards)}
 
 
@@ -1115,6 +1158,9 @@ def print_warnings(r) -> None:
         print(f"Warning: {r['to_describe']} session(s) still to describe.")
     if t["no_credits"] or t["partial_credits"]:
         print(f"Warning: cost missing for {t['no_credits']} session(s), incomplete for {t['partial_credits']}.")
+    if r["to_confirm"]:
+        print(f"Warning: estimate to confirm for {len(r['to_confirm'])} session(s): {', '.join(r['to_confirm'])} "
+              "(run annotate again after asking the user).")
 
 
 def cmd_report(args, config):
@@ -1403,6 +1449,7 @@ def main():
                                     "last-N-days, YYYY-MM, YYYY-MM-DD or YYYY-MM-DD..YYYY-MM-DD")
     c.add_argument("--project", help="only projects whose name contains this text")
     c.add_argument("--limit", type=int, default=10)
+    c.add_argument("--git", action="store_true", help="also search commit messages and pull or merge request titles")
     c.set_defaults(f=cmd_find)
     c = sp.add_parser("extract", help="filtered extract of a session, to write its summary")
     c.add_argument("id")

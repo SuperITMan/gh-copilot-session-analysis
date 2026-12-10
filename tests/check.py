@@ -56,6 +56,9 @@ v("commit body masked", wd["commits"][0]["body"], "Invoices can be exported. pas
 v("MR description masked", wd["pull_requests"][0]["description"], "token=[SECRET]")
 v("failed tests", wd["commands"], {"tests": {"runs": 2, "failed": 1}})
 v("files relative", wd["files_changed"], [{"path": "src/Export.cs", "edits": 1}])
+# find --git: words found only in a commit message ("invoices") or in a merge request title
+v("find without git", c.find_sessions(S, ["invoices"]), [])
+v("find in commits", [(s.id[:4], m) for s, m in c.find_sessions(S, ["invoices"], None, None, c.Repos())], [("aaaa", ["invoices"])])
 c.run = real_run
 v("command kinds", [c.command_kind(x) for x in ("cd app && npm test", "dotnet build", "git commit -m x", "glab mr create",
                                                   "pip install x", "ls -la", "python x.py")],
@@ -82,6 +85,17 @@ v("find by words", [(s.id[:4], m) for s, m in c.find_sessions(S, ["CSV", "export
 v("find by period", [s.id[:4] for s, _ in c.find_sessions(S, [], c.find_period("2026-11-10"))], ["aaaa", "bbbb"])
 v("find across months", [s.id[:4] for s, _ in c.find_sessions(S, [], c.find_period("2026-12-02"))], ["eeee"])
 v("find accents", [s.id[:4] for s, _ in c.find_sessions(S, ["CLIENT"], None, "portál")], ["cccc"])
+# Doubtful estimates: A has 20 min of human time; ratio 20 and 4 h minimum
+chk = lambda est, **k: c.estimate_check({"status": "done", "time_without_copilot": est, **k}, 20.0, cfg)
+v("estimate checks", [chk(x) is not None for x in ({"value": 1, "unit": "weeks"}, {"value": 6, "unit": "hours"},
+                                                    {"value": 10, "unit": "minutes"}, {"value": 3, "unit": "hours"})],
+  [True, False, True, False])
+v("confirmed estimate", chk({"value": 1, "unit": "weeks"}, estimate_confirmed=True), None)
+v("abandoned not checked", c.estimate_check({"status": "abandoned", "time_without_copilot": {"value": 1, "unit": "weeks"}}, 20.0, cfg), None)
+ra = c.analyse([a], {"sessions": {a.id: {"status": "done", "title": "t", "summary": "s",
+                                         "time_without_copilot": {"value": 2, "unit": "weeks"}}}, "months": {}},
+               cfg, c.session_period(a), c.Repos())
+v("report lists estimate to confirm", ra["to_confirm"], ["aaaa-cli"])
 for raw in ("password=hunter2", 'api_key: "abc def"', "postgres://u:pw@h/db", "Bearer abcdefghijklmnop", "ghp_"+"a"*36,
             "Server=x;Password=Zz9!;", "the password is Sunny12", "le mot de passe est Soleil12"):
     m = c.mask(raw); v("mask "+m, any(x in m for x in ("hunter2","abc def",":pw@","abcdefghij","aaaa","Zz9","Sunny","Soleil")), False)
